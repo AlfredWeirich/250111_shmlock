@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Crate-level lint guard `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing))]` to keep non-test library code panic-free.
 
 ### Changed
+- Raised minimum supported Rust version (MSRV) to **1.88** and migrated the crate to **Rust Edition 2024** (explicit `unsafe` blocks inside `unsafe fn` and `let`-chains).
+- Removed custom `rustfmt.toml` (`max_width = 70`) and formatted the codebase with standard Edition 2024 `cargo fmt`.
 - Marked `ShmError` as `#[non_exhaustive]` so new error variants can be introduced in future releases without breaking downstream `match` expressions.
 - Updated `# Errors` documentation on `open`, `write_bytes`, `write`, and `write_rkyv` to document `ShmError::Closed`.
 

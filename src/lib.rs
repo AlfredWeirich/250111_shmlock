@@ -116,18 +116,16 @@
 //! ```
 
 use libc::{
-    c_int, c_uint, mmap, munmap, sem_close, sem_open, sem_post,
-    sem_trywait, sem_unlink, sem_wait, MAP_FAILED, MAP_SHARED,
-    O_CREAT, O_EXCL, PROT_READ, PROT_WRITE, SEM_FAILED, S_IRUSR,
-    S_IWUSR,
+    MAP_FAILED, MAP_SHARED, O_CREAT, O_EXCL, PROT_READ, PROT_WRITE, S_IRUSR, S_IWUSR, SEM_FAILED,
+    c_int, c_uint, mmap, munmap, sem_close, sem_open, sem_post, sem_trywait, sem_unlink, sem_wait,
 };
 use std::{
     ffi::CString,
-    fs::{hard_link, remove_file, rename, OpenOptions},
+    fs::{OpenOptions, hard_link, remove_file, rename},
     io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     ptr, slice,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -254,9 +252,7 @@ pub enum ShmError {
     },
 
     /// The backing file is smaller than required by its header.
-    #[error(
-        "shared memory file is too small ({actual} bytes, expected at least {required})"
-    )]
+    #[error("shared memory file is too small ({actual} bytes, expected at least {required})")]
     FileTooSmall {
         /// Actual file size in bytes.
         actual: u64,
@@ -269,9 +265,7 @@ pub enum ShmError {
     InvalidHeader(&'static str),
 
     /// Segment was created with a different synchronization primitive.
-    #[error(
-        "lock mode mismatch: segment uses mode {actual}, attempted to open as mode {expected}"
-    )]
+    #[error("lock mode mismatch: segment uses mode {actual}, attempted to open as mode {expected}")]
     LockModeMismatch {
         /// Lock mode requested by the caller.
         expected: u8,
@@ -280,9 +274,7 @@ pub enum ShmError {
     },
 
     /// Segment contains data written with a different serialization format.
-    #[error(
-        "payload format mismatch: expected {expected:?}, segment contains {actual:?}"
-    )]
+    #[error("payload format mismatch: expected {expected:?}, segment contains {actual:?}")]
     FormatMismatch {
         /// Format expected by the read call.
         expected: PayloadFormat,
@@ -291,9 +283,7 @@ pub enum ShmError {
     },
 
     /// Serialized payload exceeds the per-slot capacity of the segment.
-    #[error(
-        "payload too large: needed at least {needed} bytes, capacity is {capacity} bytes"
-    )]
+    #[error("payload too large: needed at least {needed} bytes, capacity is {capacity} bytes")]
     BufferTooSmall {
         /// Required payload size in bytes (lower bound if serialization aborted early).
         needed: usize,
@@ -302,9 +292,7 @@ pub enum ShmError {
     },
 
     /// Header contained an out-of-bounds payload length or slot index.
-    #[error(
-        "corrupted payload metadata in header: length {length} (capacity {capacity})"
-    )]
+    #[error("corrupted payload metadata in header: length {length} (capacity {capacity})")]
     CorruptedLength {
         /// Length read from the header.
         length: usize,
@@ -467,10 +455,7 @@ impl Semaphore {
     /// * [`ShmError::Io`] (typically `AlreadyExists`) if a semaphore with `name`
     ///   already exists. Use [`Semaphore::create_or_replace`] to clean up stale
     ///   semaphores after an abnormal termination.
-    pub fn create(
-        name: &str,
-        initial_value: u32,
-    ) -> Result<Self, ShmError> {
+    pub fn create(name: &str, initial_value: u32) -> Result<Self, ShmError> {
         Self::create_inner(name, initial_value, false)
     }
 
@@ -485,18 +470,11 @@ impl Semaphore {
     /// # Errors
     /// * [`ShmError::InvalidSemaphoreName`] if `name` violates POSIX/macOS rules.
     /// * [`ShmError::Io`] if `sem_open` fails.
-    pub fn create_or_replace(
-        name: &str,
-        initial_value: u32,
-    ) -> Result<Self, ShmError> {
+    pub fn create_or_replace(name: &str, initial_value: u32) -> Result<Self, ShmError> {
         Self::create_inner(name, initial_value, true)
     }
 
-    fn create_inner(
-        name: &str,
-        initial_value: u32,
-        replace: bool,
-    ) -> Result<Self, ShmError> {
+    fn create_inner(name: &str, initial_value: u32, replace: bool) -> Result<Self, ShmError> {
         let name_cstr = validate_sem_name(name)?;
 
         if replace {
@@ -515,9 +493,7 @@ impl Semaphore {
         };
 
         if id == SEM_FAILED {
-            return Err(last_os_err(format!(
-                "failed to create semaphore {name}"
-            )));
+            return Err(last_os_err(format!("failed to create semaphore {name}")));
         }
 
         Ok(Self {
@@ -539,9 +515,7 @@ impl Semaphore {
         let id = unsafe { sem_open(name_cstr.as_ptr(), 0) };
 
         if id == SEM_FAILED {
-            return Err(last_os_err(format!(
-                "failed to open semaphore {name}"
-            )));
+            return Err(last_os_err(format!("failed to open semaphore {name}")));
         }
 
         Ok(Self {
@@ -591,10 +565,7 @@ impl Semaphore {
     ///
     /// # Errors
     /// * [`ShmError::Io`] if the underlying non-blocking wait fails.
-    pub fn try_lock_for(
-        &self,
-        timeout: Duration,
-    ) -> Result<Option<SemaphoreGuard<'_>>, ShmError> {
+    pub fn try_lock_for(&self, timeout: Duration) -> Result<Option<SemaphoreGuard<'_>>, ShmError> {
         if self.try_wait_for(timeout)? {
             Ok(Some(SemaphoreGuard { sem: self }))
         } else {
@@ -628,9 +599,7 @@ impl Semaphore {
             }
             let remaining = deadline.saturating_duration_since(now);
             thread::sleep(sleep_step.min(remaining));
-            sleep_step = sleep_step
-                .saturating_mul(2)
-                .min(Duration::from_millis(2));
+            sleep_step = sleep_step.saturating_mul(2).min(Duration::from_millis(2));
         }
     }
 
@@ -649,10 +618,7 @@ impl Semaphore {
                 Some(libc::EAGAIN) => return Ok(false),
                 _ => {
                     return Err(ShmError::Io {
-                        context: format!(
-                            "failed to try_wait on semaphore {}",
-                            self.name
-                        ),
+                        context: format!("failed to try_wait on semaphore {}", self.name),
                         source: err,
                     });
                 }
@@ -701,24 +667,18 @@ impl Drop for Semaphore {
         unsafe {
             if sem_close(self.id) == -1 {
                 let err = io::Error::last_os_error();
-                eprintln!(
-                    "Warning: sem_close failed for {}: {err}",
-                    self.name
-                );
+                eprintln!("Warning: sem_close failed for {}: {err}", self.name);
             }
 
             if self.creator && sem_unlink(self.name_cstr.as_ptr()) == -1 {
                 let err = io::Error::last_os_error();
-                eprintln!(
-                    "Warning: sem_unlink failed for {}: {err}",
-                    self.name
-                );
+                eprintln!("Warning: sem_unlink failed for {}: {err}", self.name);
             }
         }
     }
 }
 
-    /// Custom `rkyv` slice writer that serializes directly into an inactive
+/// Custom `rkyv` slice writer that serializes directly into an inactive
 /// shared-memory payload slot without heap allocation.
 ///
 /// Exposed in the public signature of [`LockedSharedMemory::write_rkyv`] and
@@ -824,9 +784,7 @@ impl MmapRegion {
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|source| ShmError::Io {
-                context: format!(
-                    "unable to create temporary shared memory file {tmp_path}"
-                ),
+                context: format!("unable to create temporary shared memory file {tmp_path}"),
                 source,
             })?;
 
@@ -893,9 +851,7 @@ impl MmapRegion {
             }
             let _ = remove_file(&tmp_path);
             return Err(ShmError::Io {
-                context: format!(
-                    "unable to publish shared memory file {mmap_path}"
-                ),
+                context: format!("unable to publish shared memory file {mmap_path}"),
                 source,
             });
         }
@@ -935,10 +891,9 @@ impl MmapRegion {
             });
         }
 
-        let mapped_size =
-            usize::try_from(actual_len).map_err(|_| ShmError::InvalidCapacity {
-                capacity: usize::MAX,
-            })?;
+        let mapped_size = usize::try_from(actual_len).map_err(|_| ShmError::InvalidCapacity {
+            capacity: usize::MAX,
+        })?;
 
         let addr = unsafe {
             mmap(
@@ -952,9 +907,7 @@ impl MmapRegion {
         };
 
         if addr == MAP_FAILED {
-            return Err(last_os_err(format!(
-                "failed to map memory {mmap_path}"
-            )));
+            return Err(last_os_err(format!("failed to map memory {mmap_path}")));
         }
 
         // Wrap early with `is_creator: false` so `munmap` runs automatically on
@@ -1016,8 +969,7 @@ impl MmapRegion {
 
     #[inline]
     fn slot_offset(&self, slot: u8) -> usize {
-        HEADER_SIZE
-            .saturating_add(usize::from(slot).saturating_mul(self.slot_stride))
+        HEADER_SIZE.saturating_add(usize::from(slot).saturating_mul(self.slot_stride))
     }
 
     /// Returns a mutable slice over the inactive slot for staging a new write.
@@ -1030,8 +982,7 @@ impl MmapRegion {
         let current = self.header().active_slot.load(Ordering::Acquire) & 1;
         let next = current ^ 1;
         let offset = self.slot_offset(next);
-        let slice =
-            slice::from_raw_parts_mut(self.ptr.add(offset), self.slot_capacity);
+        let slice = unsafe { slice::from_raw_parts_mut(self.ptr.add(offset), self.slot_capacity) };
         (next, slice)
     }
 
@@ -1049,12 +1000,7 @@ impl MmapRegion {
     /// Uses a compare-exchange loop on `state` so `STATE_CLOSED` is strictly
     /// terminal and can never be overwritten back to `STATE_READY`, even if a
     /// creator timed out waiting for locks during `Drop`.
-    fn publish_slot(
-        &self,
-        slot: u8,
-        written: usize,
-        format: u8,
-    ) -> Result<(), ShmError> {
+    fn publish_slot(&self, slot: u8, written: usize, format: u8) -> Result<(), ShmError> {
         let hdr = self.header();
         self.ensure_open()?;
         hdr.data_len.store(written as u64, Ordering::Release);
@@ -1107,16 +1053,15 @@ impl MmapRegion {
 
                 let slot = hdr.active_slot.load(Ordering::Acquire);
                 if slot > 1 {
-                    return Err(ShmError::InvalidHeader(
-                        "corrupted active_slot index",
-                    ));
+                    return Err(ShmError::InvalidHeader("corrupted active_slot index"));
                 }
 
-                let len = usize::try_from(hdr.data_len.load(Ordering::Acquire))
-                    .map_err(|_| ShmError::CorruptedLength {
+                let len = usize::try_from(hdr.data_len.load(Ordering::Acquire)).map_err(|_| {
+                    ShmError::CorruptedLength {
                         length: usize::MAX,
                         capacity: self.slot_capacity,
-                    })?;
+                    }
+                })?;
                 if len > self.slot_capacity {
                     return Err(ShmError::CorruptedLength {
                         length: len,
@@ -1125,7 +1070,9 @@ impl MmapRegion {
                 }
 
                 let offset = self.slot_offset(slot);
-                Ok(Some(slice::from_raw_parts(self.ptr.add(offset), len)))
+                Ok(Some(unsafe {
+                    slice::from_raw_parts(self.ptr.add(offset), len)
+                }))
             }
             _ => Err(ShmError::Closed),
         }
@@ -1143,7 +1090,7 @@ impl MmapRegion {
                 capacity: self.slot_capacity,
             });
         }
-        let (next_slot, payload) = self.inactive_slot_mut();
+        let (next_slot, payload) = unsafe { self.inactive_slot_mut() };
         let Some(dst) = payload.get_mut(..bytes.len()) else {
             return Err(ShmError::BufferTooSmall {
                 needed: bytes.len(),
@@ -1160,12 +1107,9 @@ impl MmapRegion {
     /// # Safety
     /// Caller must hold an exclusive write lock.
     #[cfg(feature = "postcard")]
-    unsafe fn write_postcard<T: Serialize>(
-        &self,
-        data: &T,
-    ) -> Result<(), ShmError> {
+    unsafe fn write_postcard<T: Serialize>(&self, data: &T) -> Result<(), ShmError> {
         self.ensure_open()?;
-        let (next_slot, payload) = self.inactive_slot_mut();
+        let (next_slot, payload) = unsafe { self.inactive_slot_mut() };
         let written = match postcard::to_slice(data, payload) {
             Ok(slice) => slice.len(),
             Err(postcard::Error::SerializeBufferFull) => {
@@ -1189,17 +1133,17 @@ impl MmapRegion {
     unsafe fn write_rkyv_direct<T>(&self, data: &T) -> Result<(), ShmError>
     where
         T: for<'a, 'b> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                RkyvSlotWriter<'b>,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
+                rkyv::api::high::HighSerializer<
+                    RkyvSlotWriter<'b>,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::rancor::Error,
+                >,
             >,
-        >,
     {
         use rkyv::ser::Positional as _;
 
         self.ensure_open()?;
-        let (next_slot, payload) = self.inactive_slot_mut();
+        let (next_slot, payload) = unsafe { self.inactive_slot_mut() };
         let overflow_needed = std::cell::Cell::new(None);
         let writer = RkyvSlotWriter {
             buf: payload,
@@ -1207,9 +1151,7 @@ impl MmapRegion {
             overflow_needed: &overflow_needed,
         };
 
-        match rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
-            data, writer,
-        ) {
+        match rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(data, writer) {
             Ok(done_writer) => {
                 let written = done_writer.pos();
                 self.publish_slot(next_slot, written, FORMAT_RKYV)
@@ -1237,20 +1179,14 @@ impl Drop for MmapRegion {
         unsafe {
             if munmap(self.ptr.cast(), self.mapped_size) == -1 {
                 let err = io::Error::last_os_error();
-                eprintln!(
-                    "Warning: munmap failed on {}: {err}",
-                    self.path
-                );
+                eprintln!("Warning: munmap failed on {}: {err}", self.path);
             }
         }
 
-        if self.is_creator {
-            if let Err(err) = remove_file(&self.path) {
-                eprintln!(
-                    "Warning: failed to remove {}: {err}",
-                    self.path
-                );
-            }
+        if self.is_creator
+            && let Err(err) = remove_file(&self.path)
+        {
+            eprintln!("Warning: failed to remove {}: {err}", self.path);
         }
     }
 }
@@ -1301,26 +1237,17 @@ impl LockedSharedMemory {
     /// # Errors
     /// * [`ShmError::InvalidCapacity`] if `capacity == 0` or overflows layout math.
     /// * [`ShmError::Io`] if file creation, `mmap`, or semaphore creation fails.
-    pub fn create_or_replace(
-        mmap_path: &str,
-        capacity: usize,
-    ) -> Result<Self, ShmError> {
+    pub fn create_or_replace(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
         Self::create_inner(mmap_path, capacity, true)
     }
 
-    fn create_inner(
-        mmap_path: &str,
-        capacity: usize,
-        replace: bool,
-    ) -> Result<Self, ShmError> {
+    fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         // Validate capacity before touching OS resources.
         let _ = compute_layout(capacity)?;
 
         if !replace && std::path::Path::new(mmap_path).exists() {
             return Err(ShmError::Io {
-                context: format!(
-                    "shared memory file {mmap_path} already exists"
-                ),
+                context: format!("shared memory file {mmap_path} already exists"),
                 source: io::Error::from(io::ErrorKind::AlreadyExists),
             });
         }
@@ -1329,12 +1256,7 @@ impl LockedSharedMemory {
         // `open()` is guaranteed to find its semaphore.
         let sem_name = derive_sem_name(mmap_path, 'l');
         let semaphore = Semaphore::create_inner(&sem_name, 1, replace)?;
-        let region = MmapRegion::create_published(
-            mmap_path,
-            capacity,
-            MODE_LOCKED,
-            replace,
-        )?;
+        let region = MmapRegion::create_published(mmap_path, capacity, MODE_LOCKED, replace)?;
 
         Ok(Self { region, semaphore })
     }
@@ -1408,10 +1330,7 @@ impl LockedSharedMemory {
     /// # Errors
     /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::Io`] if acquiring the semaphore fails.
-    pub fn with_bytes<R>(
-        &self,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<Option<R>, ShmError> {
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, ShmError> {
         let _guard = self.semaphore.lock()?;
         let opt = unsafe { self.region.read_payload_slice(None)? };
         Ok(opt.map(f))
@@ -1451,8 +1370,7 @@ impl LockedSharedMemory {
         T: for<'de> Deserialize<'de>,
     {
         let _guard = self.semaphore.lock()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
         else {
             return Ok(None);
         };
@@ -1473,12 +1391,12 @@ impl LockedSharedMemory {
     pub fn write_rkyv<T>(&self, data: &T) -> Result<(), ShmError>
     where
         T: for<'a, 'b> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                RkyvSlotWriter<'b>,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
+                rkyv::api::high::HighSerializer<
+                    RkyvSlotWriter<'b>,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::rancor::Error,
+                >,
             >,
-        >,
     {
         let _guard = self.semaphore.lock()?;
         unsafe { self.region.write_rkyv_direct(data) }
@@ -1498,10 +1416,7 @@ impl LockedSharedMemory {
     /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
     /// * [`ShmError::Io`] if acquiring the semaphore fails.
     #[cfg(feature = "rkyv")]
-    pub fn with_rkyv<T, R>(
-        &self,
-        f: impl FnOnce(&T::Archived) -> R,
-    ) -> Result<Option<R>, ShmError>
+    pub fn with_rkyv<T, R>(&self, f: impl FnOnce(&T::Archived) -> R) -> Result<Option<R>, ShmError>
     where
         T: rkyv::Archive,
         T::Archived: rkyv::Portable
@@ -1510,13 +1425,10 @@ impl LockedSharedMemory {
             >,
     {
         let _guard = self.semaphore.lock()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? })
-        else {
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
             return Ok(None);
         };
-        let archived =
-            rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
         Ok(Some(f(archived)))
     }
 
@@ -1538,15 +1450,10 @@ impl LockedSharedMemory {
         T::Archived: rkyv::Portable
             + for<'a> rkyv::bytecheck::CheckBytes<
                 rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-            > + rkyv::Deserialize<
-                T,
-                rkyv::api::high::HighDeserializer<rkyv::rancor::Error>,
-            >,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
     {
         let _guard = self.semaphore.lock()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? })
-        else {
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
             return Ok(None);
         };
         let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
@@ -1605,12 +1512,10 @@ impl Drop for RwReadGuard<'_> {
         if let Ok(_rc_guard) = self.shm.rc_mutex.lock() {
             let hdr = self.shm.region.header();
             let prev = hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                if let Err(err) = self.shm.resource.post() {
-                    eprintln!(
-                        "Warning: failed to release resource semaphore: {err}"
-                    );
-                }
+            if prev == 1
+                && let Err(err) = self.shm.resource.post()
+            {
+                eprintln!("Warning: failed to release resource semaphore: {err}");
             }
         }
     }
@@ -1643,51 +1548,25 @@ impl RWLockedSharedMemory {
     /// # Errors
     /// * [`ShmError::InvalidCapacity`] if `capacity == 0` or overflows layout math.
     /// * [`ShmError::Io`] if file creation, `mmap`, or semaphore creation fails.
-    pub fn create_or_replace(
-        mmap_path: &str,
-        capacity: usize,
-    ) -> Result<Self, ShmError> {
+    pub fn create_or_replace(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
         Self::create_inner(mmap_path, capacity, true)
     }
 
-    fn create_inner(
-        mmap_path: &str,
-        capacity: usize,
-        replace: bool,
-    ) -> Result<Self, ShmError> {
+    fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         let _ = compute_layout(capacity)?;
 
         if !replace && std::path::Path::new(mmap_path).exists() {
             return Err(ShmError::Io {
-                context: format!(
-                    "shared memory file {mmap_path} already exists"
-                ),
+                context: format!("shared memory file {mmap_path} already exists"),
                 source: io::Error::from(io::ErrorKind::AlreadyExists),
             });
         }
 
         // Create all semaphores BEFORE publishing `mmap_path` on disk.
-        let turnstile = Semaphore::create_inner(
-            &derive_sem_name(mmap_path, 't'),
-            1,
-            replace,
-        )?;
-        let resource = Semaphore::create_inner(
-            &derive_sem_name(mmap_path, 'r'),
-            1,
-            replace,
-        )?;
-        let rc_mutex = Semaphore::create_inner(
-            &derive_sem_name(mmap_path, 'm'),
-            1,
-            replace,
-        )?;
-        let region = MmapRegion::create_published(
-            mmap_path,
-            capacity,
-            MODE_RW_LOCKED,
-            replace,
-        )?;
+        let turnstile = Semaphore::create_inner(&derive_sem_name(mmap_path, 't'), 1, replace)?;
+        let resource = Semaphore::create_inner(&derive_sem_name(mmap_path, 'r'), 1, replace)?;
+        let rc_mutex = Semaphore::create_inner(&derive_sem_name(mmap_path, 'm'), 1, replace)?;
+        let region = MmapRegion::create_published(mmap_path, capacity, MODE_RW_LOCKED, replace)?;
 
         Ok(Self {
             region,
@@ -1742,21 +1621,16 @@ impl RWLockedSharedMemory {
 
     /// Bounded variant of [`Self::lock_write`] used by creator `Drop` so
     /// shutdown cannot hang indefinitely if a peer died with `SIGKILL`.
-    fn try_lock_write_for(
-        &self,
-        timeout: Duration,
-    ) -> Result<Option<RwWriteGuard<'_>>, ShmError> {
+    fn try_lock_write_for(&self, timeout: Duration) -> Result<Option<RwWriteGuard<'_>>, ShmError> {
         let deadline = Instant::now().checked_add(timeout);
-        let Some(turnstile_guard) = self.turnstile.try_lock_for(timeout)?
-        else {
+        let Some(turnstile_guard) = self.turnstile.try_lock_for(timeout)? else {
             return Ok(None);
         };
         let remaining = match deadline {
             Some(d) => d.saturating_duration_since(Instant::now()),
             None => timeout,
         };
-        let Some(resource_guard) = self.resource.try_lock_for(remaining)?
-        else {
+        let Some(resource_guard) = self.resource.try_lock_for(remaining)? else {
             return Ok(None);
         };
         Ok(Some(RwWriteGuard {
@@ -1780,11 +1654,11 @@ impl RWLockedSharedMemory {
         let hdr = self.region.header();
         let prev = hdr.reader_count.fetch_add(1, Ordering::AcqRel);
 
-        if prev == 0 {
-            if let Err(err) = self.resource.wait() {
-                hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
-                return Err(err);
-            }
+        if prev == 0
+            && let Err(err) = self.resource.wait()
+        {
+            hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(err);
         }
 
         Ok(RwReadGuard { shm: self })
@@ -1828,10 +1702,7 @@ impl RWLockedSharedMemory {
     /// # Errors
     /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::Io`] if acquiring the read lock fails.
-    pub fn with_bytes<R>(
-        &self,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<Option<R>, ShmError> {
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, ShmError> {
         let _guard = self.lock_read()?;
         let opt = unsafe { self.region.read_payload_slice(None)? };
         Ok(opt.map(f))
@@ -1871,8 +1742,7 @@ impl RWLockedSharedMemory {
         T: for<'de> Deserialize<'de>,
     {
         let _guard = self.lock_read()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
         else {
             return Ok(None);
         };
@@ -1893,12 +1763,12 @@ impl RWLockedSharedMemory {
     pub fn write_rkyv<T>(&self, data: &T) -> Result<(), ShmError>
     where
         T: for<'a, 'b> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                RkyvSlotWriter<'b>,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
+                rkyv::api::high::HighSerializer<
+                    RkyvSlotWriter<'b>,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::rancor::Error,
+                >,
             >,
-        >,
     {
         let _guard = self.lock_write()?;
         unsafe { self.region.write_rkyv_direct(data) }
@@ -1917,10 +1787,7 @@ impl RWLockedSharedMemory {
     /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
     /// * [`ShmError::Io`] if acquiring the read lock fails.
     #[cfg(feature = "rkyv")]
-    pub fn with_rkyv<T, R>(
-        &self,
-        f: impl FnOnce(&T::Archived) -> R,
-    ) -> Result<Option<R>, ShmError>
+    pub fn with_rkyv<T, R>(&self, f: impl FnOnce(&T::Archived) -> R) -> Result<Option<R>, ShmError>
     where
         T: rkyv::Archive,
         T::Archived: rkyv::Portable
@@ -1929,13 +1796,10 @@ impl RWLockedSharedMemory {
             >,
     {
         let _guard = self.lock_read()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? })
-        else {
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
             return Ok(None);
         };
-        let archived =
-            rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
         Ok(Some(f(archived)))
     }
 
@@ -1958,15 +1822,10 @@ impl RWLockedSharedMemory {
         T::Archived: rkyv::Portable
             + for<'a> rkyv::bytecheck::CheckBytes<
                 rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-            > + rkyv::Deserialize<
-                T,
-                rkyv::api::high::HighDeserializer<rkyv::rancor::Error>,
-            >,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
     {
         let _guard = self.lock_read()?;
-        let Some(slice) =
-            (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? })
-        else {
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
             return Ok(None);
         };
         let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
@@ -2133,9 +1992,7 @@ mod tests {
     #[cfg(feature = "rkyv")]
     #[test]
     fn rkyv_both_slots_aligned_and_overflow_preserves_previous() {
-        #[derive(
-            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq,
-        )]
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
         struct Record {
             id: u64,
             value: f64,
@@ -2347,10 +2204,7 @@ mod tests {
                     peer_writer.write(&Msg { v: 2 }),
                     Err(ShmError::Closed)
                 ));
-                assert!(matches!(
-                    peer_reader.read::<Msg>(),
-                    Err(ShmError::Closed)
-                ));
+                assert!(matches!(peer_reader.read::<Msg>(), Err(ShmError::Closed)));
             } else {
                 let creator = LockedSharedMemory::create(&path, 64).unwrap();
                 let peer_writer = LockedSharedMemory::open(&path).unwrap();
@@ -2361,10 +2215,7 @@ mod tests {
                     peer_writer.write(&Msg { v: 2 }),
                     Err(ShmError::Closed)
                 ));
-                assert!(matches!(
-                    peer_reader.read::<Msg>(),
-                    Err(ShmError::Closed)
-                ));
+                assert!(matches!(peer_reader.read::<Msg>(), Err(ShmError::Closed)));
             }
         }
     }
@@ -2372,9 +2223,7 @@ mod tests {
     #[cfg(feature = "rkyv")]
     #[test]
     fn rkyv_write_after_creator_drop_returns_closed() {
-        #[derive(
-            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq,
-        )]
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
         struct Msg {
             v: u64,
         }

@@ -12,10 +12,7 @@ struct MyStruct {
 }
 
 fn main() {
-    let shared_memory = match RWLockedSharedMemory::create_or_replace(
-        "/tmp/shared_memory",
-        1024,
-    ) {
+    let shared_memory = match RWLockedSharedMemory::create_or_replace("/tmp/shared_memory", 1024) {
         Ok(sm) => Arc::new(sm),
         Err(e) => {
             eprintln!("Failed to create shared memory: {}", e);
@@ -36,10 +33,7 @@ fn main() {
                 let data = MyStruct {
                     a: (run_nr + thread_id * 1000) as u16,
                     b: (run_nr * 11 % 10),
-                    c: format!(
-                        "Thread {} writing {}",
-                        thread_id, run_nr
-                    ),
+                    c: format!("Thread {} writing {}", thread_id, run_nr),
                 };
 
                 if let Err(e) = shared_memory.write(&data) {
@@ -50,16 +44,11 @@ fn main() {
                     return;
                 }
 
-                println!(
-                    "Thread {}: Written to shared memory: {:?}",
-                    thread_id, data
-                );
+                println!("Thread {}: Written to shared memory: {:?}", thread_id, data);
 
                 // simulate some working in the thread
                 let sleep_duration = rng.random_range(100..=1500);
-                std::thread::sleep(std::time::Duration::from_millis(
-                    sleep_duration,
-                ));
+                std::thread::sleep(std::time::Duration::from_millis(sleep_duration));
             }
         });
 

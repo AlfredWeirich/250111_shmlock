@@ -9,10 +9,7 @@ struct MyStruct {
 }
 
 fn main() {
-    let shared_memory = match LockedSharedMemory::create_or_replace(
-        "/tmp/shared_memory",
-        1024,
-    ) {
+    let shared_memory = match LockedSharedMemory::create_or_replace("/tmp/shared_memory", 1024) {
         Ok(sm) => sm,
         Err(e) => {
             eprintln!("Failed to create shared memory: {}", e);

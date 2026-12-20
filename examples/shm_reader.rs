@@ -10,23 +10,19 @@ struct MyStruct {
 }
 
 fn main() {
-    let shared_memory_reader =
-        match LockedSharedMemory::open("/tmp/shared_memory") {
-            Ok(sm) => sm,
-            Err(e) => {
-                eprintln!("Failed to open shared memory: {}", e);
-                return;
-            }
-        };
+    let shared_memory_reader = match LockedSharedMemory::open("/tmp/shared_memory") {
+        Ok(sm) => sm,
+        Err(e) => {
+            eprintln!("Failed to open shared memory: {}", e);
+            return;
+        }
+    };
 
     'x: loop {
         //println!("Program 2: try to read from shared memory: ");
         match shared_memory_reader.read::<MyStruct>() {
             Ok(Some(read_data)) => {
-                println!(
-                    "Program 2: Read from shared memory: {:?}",
-                    read_data
-                );
+                println!("Program 2: Read from shared memory: {:?}", read_data);
                 if (read_data.a as i32 * 11 % 10) != read_data.b {
                     eprintln!(
                         "------------> Error Program 2: Read from shared memory: {:?}",
@@ -39,9 +35,7 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(ShmError::Closed) => {
-                println!(
-                    "Program 2: Shared memory no longer available"
-                );
+                println!("Program 2: Shared memory no longer available");
                 break;
             }
             Err(e) => {

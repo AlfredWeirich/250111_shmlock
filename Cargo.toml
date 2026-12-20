@@ -1,8 +1,8 @@
 [package]
 name = "shmlock"
 version = "0.2.1"
-edition = "2021"
-rust-version = "1.81"
+edition = "2024"
+rust-version = "1.88"
 authors = ["Alfred Weirich"]
 description = "Double-buffered POSIX shared memory with exclusive and writer-fair reader-writer locking"
 license = "MIT OR Apache-2.0"

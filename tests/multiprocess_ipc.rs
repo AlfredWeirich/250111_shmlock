@@ -15,17 +15,12 @@ fn unique_ipc_path(label: &str) -> String {
     format!("/tmp/rw_shm_mp_{pid}_{id}_{label}")
 }
 
-fn open_when_published(
-    path: &str,
-    timeout: Duration,
-) -> Result<RWLockedSharedMemory, String> {
+fn open_when_published(path: &str, timeout: Duration) -> Result<RWLockedSharedMemory, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match RWLockedSharedMemory::open(path) {
             Ok(shm) => return Ok(shm),
-            Err(ShmError::Io { source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
+            Err(ShmError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 if Instant::now() >= deadline {
                     return Err(format!("timed out waiting for {path}"));
                 }
@@ -83,9 +78,7 @@ fn child_worker_entrypoint() {
             for seq in 1..=80u32 {
                 let mut frame = [0u8; 8];
                 frame[0..4].copy_from_slice(&seq.to_le_bytes());
-                frame[4..8].copy_from_slice(
-                    &seq.wrapping_mul(0x9E37_79B9).to_le_bytes(),
-                );
+                frame[4..8].copy_from_slice(&seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
                 shm.write_bytes(&frame).expect("child write_bytes failed");
                 thread::sleep(Duration::from_micros(250));
             }
@@ -98,9 +91,7 @@ fn child_worker_entrypoint() {
             loop {
                 let mut frame = [0u8; 8];
                 frame[0..4].copy_from_slice(&seq.to_le_bytes());
-                frame[4..8].copy_from_slice(
-                    &seq.wrapping_mul(0x9E37_79B9).to_le_bytes(),
-                );
+                frame[4..8].copy_from_slice(&seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
                 match shm.write_bytes(&frame) {
                     Ok(()) => {
                         seq = seq.wrapping_add(1);
@@ -141,9 +132,7 @@ fn child_worker_entrypoint() {
         }
         #[cfg(feature = "rkyv")]
         "rkyv_reader" => {
-            #[derive(
-                rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug,
-            )]
+            #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug)]
             struct ZeroCopyMsg {
                 id: u64,
                 metric: f64,
@@ -197,15 +186,13 @@ fn multiprocess_startup_race_rw_and_clean_close() {
     let mut reader2 = spawn_worker("raw_reader", &path);
 
     thread::sleep(Duration::from_millis(10));
-    let creator = RWLockedSharedMemory::create(&path, 128)
-        .expect("parent create failed");
+    let creator = RWLockedSharedMemory::create(&path, 128).expect("parent create failed");
 
     // Parent writes an initial frame so readers always have at least one frame.
     let init_seq = 10_000u32;
     let mut frame = [0u8; 8];
     frame[0..4].copy_from_slice(&init_seq.to_le_bytes());
-    frame[4..8]
-        .copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+    frame[4..8].copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
     creator.write_bytes(&frame).unwrap();
 
     // Spawn a separate writer child process writing concurrently with parent.
@@ -232,14 +219,12 @@ fn multiprocess_startup_race_rw_and_clean_close() {
 #[test]
 fn multiprocess_writer_and_reader_stop_on_creator_close() {
     let path = unique_ipc_path("writer_stops_on_close");
-    let creator = RWLockedSharedMemory::create(&path, 128)
-        .expect("parent create failed");
+    let creator = RWLockedSharedMemory::create(&path, 128).expect("parent create failed");
 
     let init_seq = 1u32;
     let mut frame = [0u8; 8];
     frame[0..4].copy_from_slice(&init_seq.to_le_bytes());
-    frame[4..8]
-        .copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+    frame[4..8].copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
     creator.write_bytes(&frame).unwrap();
 
     let mut writer_child = spawn_worker("raw_writer_until_closed", &path);

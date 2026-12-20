@@ -23,7 +23,7 @@ Double-buffered POSIX shared memory for Rust with inter-process synchronization 
 
 ## Installation
 
-Minimum supported Rust version (MSRV): **1.81**  
+Minimum supported Rust version (MSRV): **1.88**  
 Supported platforms: **Linux** and **macOS** (POSIX `mmap` + named semaphores).
 
 Add `shmlock` to your `Cargo.toml`:
