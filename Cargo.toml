@@ -1,6 +1,6 @@
 [package]
 name = "shmlock"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.81"
 authors = ["Alfred Weirich"]
@@ -9,8 +9,8 @@ license = "MIT OR Apache-2.0"
 keywords = ["shared-memory", "ipc", "mmap", "semaphore", "rwlock"]
 categories = ["concurrency", "os::unix-apis", "memory-management"]
 exclude = ["log", ".tokensave"]
-# readme = "README.md"
-# repository = "https://github.com/AlfredWeirich/shmlock"
+readme = "README.md"
+repository = "https://github.com/AlfredWeirich/shmlock"
 # homepage = "https://github.com/AlfredWeirich/shmlock"
 
 [package.metadata.docs.rs]
