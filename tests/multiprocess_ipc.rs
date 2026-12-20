@@ -90,6 +90,33 @@ fn child_worker_entrypoint() {
                 thread::sleep(Duration::from_micros(250));
             }
         }
+        "raw_writer_until_closed" => {
+            let shm = open_when_published(&path, Duration::from_secs(5))
+                .expect("child raw_writer_until_closed failed to open");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seq = 1u32;
+            loop {
+                let mut frame = [0u8; 8];
+                frame[0..4].copy_from_slice(&seq.to_le_bytes());
+                frame[4..8].copy_from_slice(
+                    &seq.wrapping_mul(0x9E37_79B9).to_le_bytes(),
+                );
+                match shm.write_bytes(&frame) {
+                    Ok(()) => {
+                        seq = seq.wrapping_add(1);
+                    }
+                    Err(ShmError::Closed) => break,
+                    Err(e) => {
+                        panic!("unexpected write error in child: {e}")
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child raw_writer_until_closed timed out waiting for Closed"
+                );
+                thread::sleep(Duration::from_micros(250));
+            }
+        }
         #[cfg(feature = "postcard")]
         "postcard_reader" => {
             #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
@@ -200,6 +227,33 @@ fn multiprocess_startup_race_rw_and_clean_close() {
 
     assert!(reader1.wait().unwrap().success());
     assert!(reader2.wait().unwrap().success());
+}
+
+#[test]
+fn multiprocess_writer_and_reader_stop_on_creator_close() {
+    let path = unique_ipc_path("writer_stops_on_close");
+    let creator = RWLockedSharedMemory::create(&path, 128)
+        .expect("parent create failed");
+
+    let init_seq = 1u32;
+    let mut frame = [0u8; 8];
+    frame[0..4].copy_from_slice(&init_seq.to_le_bytes());
+    frame[4..8]
+        .copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+    creator.write_bytes(&frame).unwrap();
+
+    let mut writer_child = spawn_worker("raw_writer_until_closed", &path);
+    let mut reader_child = spawn_worker("raw_reader", &path);
+
+    // Let both child writer and child reader run concurrently for a bit.
+    thread::sleep(Duration::from_millis(40));
+
+    // Dropping creator marks the segment closed; child writer must observe
+    // `Closed` instead of resurrecting `STATE_READY`, so both children exit.
+    drop(creator);
+
+    assert!(writer_child.wait().unwrap().success());
+    assert!(reader_child.wait().unwrap().success());
 }
 
 #[cfg(feature = "postcard")]

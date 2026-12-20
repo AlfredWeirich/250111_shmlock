@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Unit tests verifying `ShmError::Closed` on writes and `open()` after creator drop across raw bytes, `postcard`, and `rkyv` (`write_after_creator_drop_returns_closed_and_preserves_closed_state`, `postcard_write_after_creator_drop_returns_closed`, `rkyv_write_after_creator_drop_returns_closed`, `publish_slot_and_open_reject_closed_segment`).
+- Unit test verifying extreme semaphore timeouts (`Duration::MAX`, `Duration::ZERO`) do not panic (`semaphore_extreme_timeouts_do_not_panic`).
+- Multi-process integration test `multiprocess_writer_and_reader_stop_on_creator_close` ensuring concurrent peer writers and readers terminate cleanly when the creator drops the segment.
+- Crate-level lint guard `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing))]` to keep non-test library code panic-free.
+
+### Changed
+- Marked `ShmError` as `#[non_exhaustive]` so new error variants can be introduced in future releases without breaking downstream `match` expressions.
+- Updated `# Errors` documentation on `open`, `write_bytes`, `write`, and `write_rkyv` to document `ShmError::Closed`.
+
+### Fixed
+- Prevented writes on a closed shared memory segment from succeeding or overwriting `STATE_CLOSED` back to `STATE_READY`; `publish_slot` now enforces `STATE_CLOSED` as strictly terminal via `compare_exchange_weak`, and `open()` rejects already-closed segments with `ShmError::Closed`.
+- Prevented potential runtime panics in `Semaphore::try_wait_for` and `RWLockedSharedMemory::try_lock_write_for` on large timeouts (e.g., `Duration::MAX`) by using `Instant::checked_add`, `saturating_duration_since`, and `saturating_mul`.
+- Replaced unchecked slice indexing and arithmetic in non-test library paths (`validate_sem_name`, `RkyvSlotWriter::write`, `write_payload_bytes`, `write_postcard`, `compute_layout`, `slot_offset`, `inactive_slot_mut`) with panic-free equivalents (`strip_prefix`, `get_mut`, `checked_*`, `saturating_*`).
+- Fixed stale crate name reference (`shared_memory` → `shmlock`) in `ShmError::InvalidHeader` documentation.
+
+## [0.2.1] - 2026-12-20
+
+### Added
+- Added comprehensive English `README.md` with quick-start code examples (`postcard`, `rkyv`, raw bytes, standalone `Semaphore`), architecture and memory layout overview, walkthrough of all `examples/`, error reference, and link to the accompanying Medium article.
+- Enabled `readme` and `repository` metadata fields in `Cargo.toml`.
+
+## [0.2.0] - 2026-12-20
+
+### Added
+- Initial refactored release of `shmlock` under dual `MIT OR Apache-2.0` licensing.
+- `LockedSharedMemory`: double-buffered POSIX shared memory with exclusive binary semaphore synchronization across threads and processes.
+- `RWLockedSharedMemory`: double-buffered POSIX shared memory with writer-fair reader-writer locking (turnstile/resource/mutex protocol) allowing multiple concurrent readers without busy-polling or writer starvation.
+- `Semaphore` and RAII `SemaphoreGuard`: safe wrapper around POSIX named semaphores with `EINTR` handling, `try_wait`, and cross-platform `try_wait_for` / `try_lock_for`.
+- 32-byte, 16-byte-aligned atomic `ShmHeader` with two 16-byte-aligned double-buffered payload slots preserving the previous valid payload on failed writes (`ShmError::BufferTooSmall`).
+- Atomic segment publication (`hard_link` for `create`, `rename` onto a fresh inode for `create_or_replace`) and deterministic 64-bit FNV-1a semaphore naming compatible with macOS's 31-byte `PSEMNAMLEN` limit.
+- Payload APIs for raw bytes (`write_bytes`, `read_bytes`, `with_bytes`), `postcard` *(default feature)* (`write`, `read`), and `rkyv` *(optional feature)* (`write_rkyv`, zero-copy `with_rkyv`, `read_rkyv`).
+- Common `ShmError` error enum and `PayloadFormat` format tracking with mode and format mismatch validation.
+- Runnable examples (`shm_writer`, `shm_reader`, `rwshm_writer`, `rwshm_reader`, `rkyv_zero_copy`, `tst_sem`) and multi-process IPC integration tests (`tests/multiprocess_ipc.rs`).
+
+[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.1
+[0.2.0]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.0

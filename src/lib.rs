@@ -1,4 +1,13 @@
 #![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 //! Double-buffered POSIX shared memory with inter-process synchronization.
 //!
 //! `shmlock` provides two synchronized shared-memory abstractions backed
@@ -141,7 +150,8 @@ const MODE_RW_LOCKED: u8 = 2;
 const STATE_EMPTY: u8 = 0;
 /// Segment contains a valid published payload in `active_slot`.
 const STATE_READY: u8 = 1;
-/// Creator has dropped and closed the segment; further reads return [`ShmError::Closed`].
+/// Creator has dropped and closed the segment; further reads, writes, and opens
+/// return [`ShmError::Closed`].
 const STATE_CLOSED: u8 = 2;
 
 const FORMAT_NONE: u8 = 0;
@@ -209,8 +219,13 @@ impl PayloadFormat {
     }
 }
 
-/// Errors returned by shared memory and semaphore operations.
+/// Common error type returned by all shared memory and semaphore operations
+/// in `shmlock`.
+///
+/// Marked `#[non_exhaustive]` so additional variants may be introduced in
+/// future releases without breaking downstream `match` expressions.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ShmError {
     /// An operating system or I/O error occurred.
     #[error("{context}: {source}")]
@@ -249,7 +264,7 @@ pub enum ShmError {
         required: usize,
     },
 
-    /// The file does not contain a valid `shared_memory` header or version.
+    /// The file does not contain a valid `shmlock` header or version.
     #[error("invalid or incompatible shared memory header: {0}")]
     InvalidHeader(&'static str),
 
@@ -344,19 +359,19 @@ fn derive_sem_name(mmap_path: &str, suffix: char) -> String {
 
 /// Validates POSIX named-semaphore naming constraints across Linux and macOS.
 fn validate_sem_name(name: &str) -> Result<CString, ShmError> {
-    if !name.starts_with('/') {
+    let Some(rest) = name.strip_prefix('/') else {
         return Err(ShmError::InvalidSemaphoreName {
             name: name.to_string(),
             reason: "must start with '/'",
         });
-    }
-    if name.len() <= 1 {
+    };
+    if rest.is_empty() {
         return Err(ShmError::InvalidSemaphoreName {
             name: name.to_string(),
             reason: "must contain at least one character after '/'",
         });
     }
-    if name[1..].contains('/') {
+    if rest.contains('/') {
         return Err(ShmError::InvalidSemaphoreName {
             name: name.to_string(),
             reason: "must not contain additional '/' characters",
@@ -386,7 +401,7 @@ fn compute_layout(capacity: usize) -> Result<(usize, usize), ShmError> {
         capacity
     } else {
         capacity
-            .checked_add(16 - rem)
+            .checked_add(16usize.saturating_sub(rem))
             .ok_or(ShmError::InvalidCapacity { capacity })?
     };
     let two_slots = stride
@@ -598,7 +613,10 @@ impl Semaphore {
     /// # Errors
     /// * [`ShmError::Io`] if `sem_trywait` fails with an unexpected OS error.
     pub fn try_wait_for(&self, timeout: Duration) -> Result<bool, ShmError> {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            self.wait()?;
+            return Ok(true);
+        };
         let mut sleep_step = Duration::from_micros(100);
         loop {
             if self.try_wait()? {
@@ -608,9 +626,11 @@ impl Semaphore {
             if now >= deadline {
                 return Ok(false);
             }
-            let remaining = deadline - now;
+            let remaining = deadline.saturating_duration_since(now);
             thread::sleep(sleep_step.min(remaining));
-            sleep_step = (sleep_step * 2).min(Duration::from_millis(2));
+            sleep_step = sleep_step
+                .saturating_mul(2)
+                .min(Duration::from_millis(2));
         }
     }
 
@@ -745,15 +765,21 @@ impl rkyv::ser::Positional for RkyvSlotWriter<'_> {
 #[cfg(feature = "rkyv")]
 impl<E: rkyv::rancor::Source> rkyv::ser::Writer<E> for RkyvSlotWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), E> {
-        let needed = self.pos.saturating_add(bytes.len());
-        if needed > self.buf.len() {
+        let Some(needed) = self.pos.checked_add(bytes.len()) else {
+            self.overflow_needed.set(Some(usize::MAX));
+            return Err(E::new(RkyvSlotOverflow {
+                needed: usize::MAX,
+                capacity: self.buf.len(),
+            }));
+        };
+        let Some(dst) = self.buf.get_mut(self.pos..needed) else {
             self.overflow_needed.set(Some(needed));
             return Err(E::new(RkyvSlotOverflow {
                 needed,
                 capacity: self.buf.len(),
             }));
-        }
-        self.buf[self.pos..needed].copy_from_slice(bytes);
+        };
+        dst.copy_from_slice(bytes);
         self.pos = needed;
         Ok(())
     }
@@ -970,6 +996,8 @@ impl MmapRegion {
             });
         }
 
+        region.ensure_open()?;
+
         region.slot_capacity = slot_capacity;
         region.slot_stride = slot_stride;
         Ok(region)
@@ -988,7 +1016,8 @@ impl MmapRegion {
 
     #[inline]
     fn slot_offset(&self, slot: u8) -> usize {
-        HEADER_SIZE + (slot as usize) * self.slot_stride
+        HEADER_SIZE
+            .saturating_add(usize::from(slot).saturating_mul(self.slot_stride))
     }
 
     /// Returns a mutable slice over the inactive slot for staging a new write.
@@ -999,20 +1028,56 @@ impl MmapRegion {
     #[allow(clippy::mut_from_ref)]
     unsafe fn inactive_slot_mut(&self) -> (u8, &mut [u8]) {
         let current = self.header().active_slot.load(Ordering::Acquire) & 1;
-        let next = 1 - current;
+        let next = current ^ 1;
         let offset = self.slot_offset(next);
         let slice =
             slice::from_raw_parts_mut(self.ptr.add(offset), self.slot_capacity);
         (next, slice)
     }
 
-    /// Publishes a completed write into `slot`.
-    fn publish_slot(&self, slot: u8, written: usize, format: u8) {
+    /// Returns `Err(ShmError::Closed)` if the segment has been closed by its creator.
+    #[inline]
+    fn ensure_open(&self) -> Result<(), ShmError> {
+        match self.header().state.load(Ordering::Acquire) {
+            STATE_EMPTY | STATE_READY => Ok(()),
+            _ => Err(ShmError::Closed),
+        }
+    }
+
+    /// Publishes a completed write into `slot` unless the segment has been closed.
+    ///
+    /// Uses a compare-exchange loop on `state` so `STATE_CLOSED` is strictly
+    /// terminal and can never be overwritten back to `STATE_READY`, even if a
+    /// creator timed out waiting for locks during `Drop`.
+    fn publish_slot(
+        &self,
+        slot: u8,
+        written: usize,
+        format: u8,
+    ) -> Result<(), ShmError> {
         let hdr = self.header();
+        self.ensure_open()?;
         hdr.data_len.store(written as u64, Ordering::Release);
         hdr.format.store(format, Ordering::Release);
         hdr.active_slot.store(slot, Ordering::Release);
-        hdr.state.store(STATE_READY, Ordering::Release);
+
+        let mut current = hdr.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                STATE_EMPTY | STATE_READY => {
+                    match hdr.state.compare_exchange_weak(
+                        current,
+                        STATE_READY,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => current = actual,
+                    }
+                }
+                _ => return Err(ShmError::Closed),
+            }
+        }
     }
 
     /// Returns the valid payload slice from the active slot.
@@ -1071,6 +1136,7 @@ impl MmapRegion {
     /// # Safety
     /// Caller must hold an exclusive write lock.
     unsafe fn write_payload_bytes(&self, bytes: &[u8]) -> Result<(), ShmError> {
+        self.ensure_open()?;
         if bytes.len() > self.slot_capacity {
             return Err(ShmError::BufferTooSmall {
                 needed: bytes.len(),
@@ -1078,9 +1144,14 @@ impl MmapRegion {
             });
         }
         let (next_slot, payload) = self.inactive_slot_mut();
-        payload[..bytes.len()].copy_from_slice(bytes);
-        self.publish_slot(next_slot, bytes.len(), FORMAT_RAW);
-        Ok(())
+        let Some(dst) = payload.get_mut(..bytes.len()) else {
+            return Err(ShmError::BufferTooSmall {
+                needed: bytes.len(),
+                capacity: self.slot_capacity,
+            });
+        };
+        dst.copy_from_slice(bytes);
+        self.publish_slot(next_slot, bytes.len(), FORMAT_RAW)
     }
 
     /// Serializes `data` with `postcard` into the inactive slot and flips `active_slot`
@@ -1093,19 +1164,19 @@ impl MmapRegion {
         &self,
         data: &T,
     ) -> Result<(), ShmError> {
+        self.ensure_open()?;
         let (next_slot, payload) = self.inactive_slot_mut();
         let written = match postcard::to_slice(data, payload) {
             Ok(slice) => slice.len(),
             Err(postcard::Error::SerializeBufferFull) => {
                 return Err(ShmError::BufferTooSmall {
-                    needed: self.slot_capacity + 1,
+                    needed: self.slot_capacity.saturating_add(1),
                     capacity: self.slot_capacity,
                 });
             }
             Err(e) => return Err(ShmError::Postcard(e)),
         };
-        self.publish_slot(next_slot, written, FORMAT_POSTCARD);
-        Ok(())
+        self.publish_slot(next_slot, written, FORMAT_POSTCARD)
     }
 
     /// Serializes `data` with `rkyv` into the inactive slot and flips `active_slot`
@@ -1127,6 +1198,7 @@ impl MmapRegion {
     {
         use rkyv::ser::Positional as _;
 
+        self.ensure_open()?;
         let (next_slot, payload) = self.inactive_slot_mut();
         let overflow_needed = std::cell::Cell::new(None);
         let writer = RkyvSlotWriter {
@@ -1140,8 +1212,7 @@ impl MmapRegion {
         ) {
             Ok(done_writer) => {
                 let written = done_writer.pos();
-                self.publish_slot(next_slot, written, FORMAT_RKYV);
-                Ok(())
+                self.publish_slot(next_slot, written, FORMAT_RKYV)
             }
             Err(err) => {
                 if let Some(needed) = overflow_needed.get() {
@@ -1277,6 +1348,7 @@ impl LockedSharedMemory {
     /// * [`ShmError::InvalidHeader`] if magic bytes or protocol version do not match.
     /// * [`ShmError::LockModeMismatch`] if the file was created as
     ///   [`RWLockedSharedMemory`].
+    /// * [`ShmError::Closed`] if the creator has already closed the segment.
     pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
         let region = MmapRegion::open(mmap_path, MODE_LOCKED)?;
         let sem_name = derive_sem_name(mmap_path, 'l');
@@ -1295,6 +1367,7 @@ impl LockedSharedMemory {
     /// them as the active message.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if `bytes.len() > self.capacity()` (the
     ///   previously published message remains intact).
     /// * [`ShmError::Io`] if acquiring the semaphore fails.
@@ -1348,6 +1421,7 @@ impl LockedSharedMemory {
     /// without intermediate heap allocation and publishes it atomically.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if the serialized payload exceeds
     ///   `self.capacity()` (the previously published message remains intact).
     /// * [`ShmError::Postcard`] for other serialization failures.
@@ -1390,6 +1464,7 @@ impl LockedSharedMemory {
     /// slot without intermediate heap allocation and publishes it atomically.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if the archived representation exceeds
     ///   `self.capacity()` (the previously published message remains intact).
     /// * [`ShmError::Rkyv`] for other archiving errors.
@@ -1631,6 +1706,7 @@ impl RWLockedSharedMemory {
     /// * [`ShmError::InvalidHeader`] if magic bytes or protocol version do not match.
     /// * [`ShmError::LockModeMismatch`] if the file was created as
     ///   [`LockedSharedMemory`].
+    /// * [`ShmError::Closed`] if the creator has already closed the segment.
     pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
         let region = MmapRegion::open(mmap_path, MODE_RW_LOCKED)?;
         let turnstile = Semaphore::open(&derive_sem_name(mmap_path, 't'))?;
@@ -1670,12 +1746,15 @@ impl RWLockedSharedMemory {
         &self,
         timeout: Duration,
     ) -> Result<Option<RwWriteGuard<'_>>, ShmError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let Some(turnstile_guard) = self.turnstile.try_lock_for(timeout)?
         else {
             return Ok(None);
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => timeout,
+        };
         let Some(resource_guard) = self.resource.try_lock_for(remaining)?
         else {
             return Ok(None);
@@ -1715,6 +1794,7 @@ impl RWLockedSharedMemory {
     /// synchronization and atomically publishes them.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if `bytes.len() > self.capacity()` (the
     ///   previously published message remains intact).
     /// * [`ShmError::Io`] if acquiring the writer lock fails.
@@ -1761,6 +1841,7 @@ impl RWLockedSharedMemory {
     /// an exclusive write lock without intermediate heap allocation.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if the serialized payload exceeds
     ///   `self.capacity()` (the previously published message remains intact).
     /// * [`ShmError::Postcard`] for other serialization errors.
@@ -1803,6 +1884,7 @@ impl RWLockedSharedMemory {
     /// slot under an exclusive write lock without intermediate heap allocation.
     ///
     /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
     /// * [`ShmError::BufferTooSmall`] if the archived payload exceeds
     ///   `self.capacity()` (the previously published message remains intact).
     /// * [`ShmError::Rkyv`] for other archiving errors.
@@ -2191,5 +2273,212 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn write_after_creator_drop_returns_closed_and_preserves_closed_state() {
+        // LockedSharedMemory
+        {
+            let path = unique_path("locked_write_after_close");
+            let creator = LockedSharedMemory::create(&path, 64).unwrap();
+            let peer_writer = LockedSharedMemory::open(&path).unwrap();
+            let peer_reader = LockedSharedMemory::open(&path).unwrap();
+
+            creator.write_bytes(b"alive").unwrap();
+            assert_eq!(
+                peer_reader.read_bytes().unwrap().as_deref(),
+                Some(&b"alive"[..])
+            );
+
+            drop(creator);
+
+            assert!(matches!(
+                peer_writer.write_bytes(b"too-late"),
+                Err(ShmError::Closed)
+            ));
+            // Oversized writes on a closed segment also report Closed rather than BufferTooSmall.
+            assert!(matches!(
+                peer_writer.write_bytes(&[0u8; 128]),
+                Err(ShmError::Closed)
+            ));
+            // Closed state must remain terminal for all readers.
+            assert!(matches!(peer_reader.read_bytes(), Err(ShmError::Closed)));
+        }
+
+        // RWLockedSharedMemory
+        {
+            let path = unique_path("rw_write_after_close");
+            let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+            let peer_writer = RWLockedSharedMemory::open(&path).unwrap();
+            let peer_reader = RWLockedSharedMemory::open(&path).unwrap();
+
+            creator.write_bytes(b"alive").unwrap();
+            drop(creator);
+
+            assert!(matches!(
+                peer_writer.write_bytes(b"too-late"),
+                Err(ShmError::Closed)
+            ));
+            assert!(matches!(peer_reader.read_bytes(), Err(ShmError::Closed)));
+        }
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn postcard_write_after_creator_drop_returns_closed() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Msg {
+            v: u32,
+        }
+
+        for is_rw in [false, true] {
+            let path = unique_path(if is_rw {
+                "rw_postcard_write_after_close"
+            } else {
+                "locked_postcard_write_after_close"
+            });
+            if is_rw {
+                let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+                let peer_writer = RWLockedSharedMemory::open(&path).unwrap();
+                let peer_reader = RWLockedSharedMemory::open(&path).unwrap();
+                creator.write(&Msg { v: 1 }).unwrap();
+                drop(creator);
+                assert!(matches!(
+                    peer_writer.write(&Msg { v: 2 }),
+                    Err(ShmError::Closed)
+                ));
+                assert!(matches!(
+                    peer_reader.read::<Msg>(),
+                    Err(ShmError::Closed)
+                ));
+            } else {
+                let creator = LockedSharedMemory::create(&path, 64).unwrap();
+                let peer_writer = LockedSharedMemory::open(&path).unwrap();
+                let peer_reader = LockedSharedMemory::open(&path).unwrap();
+                creator.write(&Msg { v: 1 }).unwrap();
+                drop(creator);
+                assert!(matches!(
+                    peer_writer.write(&Msg { v: 2 }),
+                    Err(ShmError::Closed)
+                ));
+                assert!(matches!(
+                    peer_reader.read::<Msg>(),
+                    Err(ShmError::Closed)
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn rkyv_write_after_creator_drop_returns_closed() {
+        #[derive(
+            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq,
+        )]
+        struct Msg {
+            v: u64,
+        }
+
+        for is_rw in [false, true] {
+            let path = unique_path(if is_rw {
+                "rw_rkyv_write_after_close"
+            } else {
+                "locked_rkyv_write_after_close"
+            });
+            if is_rw {
+                let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+                let peer_writer = RWLockedSharedMemory::open(&path).unwrap();
+                let peer_reader = RWLockedSharedMemory::open(&path).unwrap();
+                creator.write_rkyv(&Msg { v: 1 }).unwrap();
+                drop(creator);
+                assert!(matches!(
+                    peer_writer.write_rkyv(&Msg { v: 2 }),
+                    Err(ShmError::Closed)
+                ));
+                assert!(matches!(
+                    peer_reader.read_rkyv::<Msg>(),
+                    Err(ShmError::Closed)
+                ));
+            } else {
+                let creator = LockedSharedMemory::create(&path, 64).unwrap();
+                let peer_writer = LockedSharedMemory::open(&path).unwrap();
+                let peer_reader = LockedSharedMemory::open(&path).unwrap();
+                creator.write_rkyv(&Msg { v: 1 }).unwrap();
+                drop(creator);
+                assert!(matches!(
+                    peer_writer.write_rkyv(&Msg { v: 2 }),
+                    Err(ShmError::Closed)
+                ));
+                assert!(matches!(
+                    peer_reader.read_rkyv::<Msg>(),
+                    Err(ShmError::Closed)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn publish_slot_and_open_reject_closed_segment() {
+        // LockedSharedMemory: hard link keeps the inode reachable after creator Drop
+        // so `open()` deterministically observes `STATE_CLOSED`.
+        {
+            let path = unique_path("open_closed_locked");
+            let link_path = format!("{path}.link");
+            let creator = LockedSharedMemory::create(&path, 64).unwrap();
+            let peer = LockedSharedMemory::open(&path).unwrap();
+            hard_link(&path, &link_path).unwrap();
+
+            // Even if `publish_slot` is called directly after `mark_closed`,
+            // it must fail with `Closed` and never overwrite `STATE_CLOSED`.
+            creator.region.mark_closed();
+            assert!(matches!(
+                peer.region.publish_slot(1, 4, FORMAT_RAW),
+                Err(ShmError::Closed)
+            ));
+            assert_eq!(
+                peer.region.header().state.load(Ordering::Acquire),
+                STATE_CLOSED
+            );
+
+            drop(creator);
+            assert!(matches!(
+                LockedSharedMemory::open(&link_path),
+                Err(ShmError::Closed)
+            ));
+            let _ = remove_file(&link_path);
+        }
+
+        // RWLockedSharedMemory
+        {
+            let path = unique_path("open_closed_rw");
+            let link_path = format!("{path}.link");
+            let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+            hard_link(&path, &link_path).unwrap();
+
+            drop(creator);
+            assert!(matches!(
+                RWLockedSharedMemory::open(&link_path),
+                Err(ShmError::Closed)
+            ));
+            let _ = remove_file(&link_path);
+        }
+    }
+
+    #[test]
+    fn semaphore_extreme_timeouts_do_not_panic() {
+        let sem_name = format!("/shmlock_ut_to_{}", std::process::id());
+        let sem = Semaphore::create_or_replace(&sem_name, 1).unwrap();
+
+        // Duration::MAX must not panic in `Instant::now() + timeout`.
+        let guard = sem.try_lock_for(Duration::MAX).unwrap();
+        assert!(guard.is_some());
+
+        // Zero timeout on an already-acquired semaphore returns Ok(None) cleanly.
+        assert!(sem.try_lock_for(Duration::ZERO).unwrap().is_none());
+        assert!(!sem.try_wait_for(Duration::ZERO).unwrap());
+
+        drop(guard);
+        assert!(sem.try_wait_for(Duration::MAX).unwrap());
+        sem.post().unwrap();
     }
 }
