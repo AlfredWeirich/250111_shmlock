@@ -12,13 +12,13 @@ Double-buffered POSIX shared memory for Rust with inter-process synchronization 
 
 ## Key Features
 
-- **Double-buffered slots:** Every backing file contains a 32-byte atomic header followed by two 16-byte-aligned payload slots. Writers serialize directly into the inactive slot and flip the active slot only on success, so failed writes (such as `ShmError::BufferTooSmall`) leave the previously published message intact.
+- **Double-buffered slots:** Every backing file contains a 48-byte atomic header followed by two 16-byte-aligned payload slots. Writers serialize directly into the inactive slot and flip the active slot only on success, so failed writes (such as `ShmError::BufferTooSmall`) leave the previously published message intact.
 - **Zero-copy & low-overhead serialization:**
   - Raw byte slices (`write_bytes`, `read_bytes`, `with_bytes`) with zero extra dependencies when using `--no-default-features`.
   - **`postcard`** *(default feature)*: compact `serde` serialization directly into and from mapped memory without intermediate heap allocations.
   - **`rkyv`** *(optional feature)*: direct-to-slot archiving into 16-byte-aligned slots with `bytecheck`-validated zero-copy reads (`with_rkyv`) and owned deserialization (`read_rkyv`).
 - **Atomic publication:** Semaphores are created *before* the initialized backing file is atomically linked (`hard_link`) or replaced (`rename`) at the target path, eliminating startup `ENOENT` races and avoiding `SIGBUS` when replacing stale segments.
-- **macOS & Linux compatible:** Semaphore names are deterministically hashed with 64-bit FNV-1a (`/shm_<16-hex>_<suffix>`, 23 bytes), staying well below macOS's 31-byte `PSEMNAMLEN` limit regardless of backing file path length.
+- **macOS, Linux & container compatible:** Each segment stores a unique 64-bit `sem_id` in its header and derives short POSIX semaphore names (`/shm_<16-hex>_<suffix>`, 23 bytes), staying well below macOS's 31-byte `PSEMNAMLEN` limit and working across symlinks, hard links, relative paths, and container bind-mounts.
 - **Graceful shutdown:** Dropping the creator handle marks the segment as closed (returning `ShmError::Closed` to readers), unmaps memory, removes the backing file, and unlinks the associated semaphores.
 
 ## Installation
@@ -193,17 +193,18 @@ fn main() -> Result<(), ShmError> {
 
 ## Architecture & Memory Layout
 
-Each backing file has a 32-byte, 16-byte-aligned atomic header (`ShmHeader`) followed by two 16-byte-aligned payload slots:
+Each backing file has a 48-byte, 16-byte-aligned atomic header (`ShmHeader`) followed by two 16-byte-aligned payload slots:
 
 ```text
-Offset 0                       Offset 32                    Offset 32 + slot_stride
+Offset 0                       Offset 48                    Offset 48 + slot_stride
 +------------------------------+----------------------------+----------------------------+
-| ShmHeader (32 B, align 16)   | Payload Slot 0             | Payload Slot 1             |
+| ShmHeader (48 B, align 16)   | Payload Slot 0             | Payload Slot 1             |
 |  - magic ("SHM1")            |  capacity bytes            |  capacity bytes            |
 |  - version, lock_mode, state |  (padded to 16 B stride)   |  (padded to 16 B stride)   |
 |  - active_slot, format       |                            |                            |
 |  - reader_count              |                            |                            |
 |  - slot_capacity, data_len   |                            |                            |
+|  - sem_id (64-bit instance)  |                            |                            |
 +------------------------------+----------------------------+----------------------------+
 ```
 

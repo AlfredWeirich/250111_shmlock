@@ -5,7 +5,9 @@
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
-        clippy::indexing_slicing
+        clippy::indexing_slicing,
+        clippy::print_stdout,
+        clippy::print_stderr
     )
 )]
 //! Double-buffered POSIX shared memory with inter-process synchronization.
@@ -21,18 +23,19 @@
 //!
 //! # Memory Layout
 //!
-//! Every backing file contains a 32-byte, 16-byte-aligned atomic header
+//! Every backing file contains a 48-byte, 16-byte-aligned atomic header
 //! followed by **two** 16-byte-aligned payload slots (double-buffering):
 //!
 //! ```text
-//! Offset 0                       Offset 32                    Offset 32 + slot_stride
+//! Offset 0                       Offset 48                    Offset 48 + slot_stride
 //! +------------------------------+----------------------------+----------------------------+
-//! | ShmHeader (32 B, align 16)   | Payload Slot 0             | Payload Slot 1             |
+//! | ShmHeader (48 B, align 16)   | Payload Slot 0             | Payload Slot 1             |
 //! |  - magic ("SHM1")            |  capacity bytes            |  capacity bytes            |
 //! |  - version, lock_mode, state |  (padded to 16 B stride)   |  (padded to 16 B stride)   |
 //! |  - active_slot, format       |                            |                            |
 //! |  - reader_count              |                            |                            |
 //! |  - slot_capacity, data_len   |                            |                            |
+//! |  - sem_id (64-bit instance)  |                            |                            |
 //! +------------------------------+----------------------------+----------------------------+
 //! ```
 //!
@@ -51,10 +54,11 @@
 //!   fully initialized backing file is atomically linked (`hard_link`) or
 //!   replaced (`rename`) at the target path, preventing startup `ENOENT` races
 //!   for readers polling `open()`.
-//! - **macOS Compatibility**: POSIX semaphore names are derived via a
-//!   deterministic 64-bit FNV-1a hash (`/shm_<16-hex>_<suffix>`, 23 bytes),
-//!   staying safely under macOS's 31-byte `PSEMNAMLEN` limit regardless of
-//!   file path length.
+//! - **macOS & Container Compatibility**: Each segment stores a unique 64-bit
+//!   `sem_id` directly in [`ShmHeader`], deriving short POSIX semaphore names
+//!   (`/shm_<16-hex>_<suffix>`, 23 bytes) that stay safely under macOS's
+//!   31-byte `PSEMNAMLEN` limit and work seamlessly across symlinks, hard links,
+//!   relative paths, and container bind-mounts.
 //! - **Crash Limitations**: Like all POSIX named-semaphore locks, an
 //!   uncatchable `SIGKILL` delivered while a process holds a lock leaves that
 //!   semaphore decremented. Creator `Drop` uses a bounded timeout before
@@ -122,12 +126,16 @@ use libc::{
 use std::{
     ffi::CString,
     fs::{OpenOptions, hard_link, remove_file, rename},
-    io,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     ptr, slice,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -137,7 +145,7 @@ use serde::{Deserialize, Serialize};
 /// Magic bytes (`"SHM1"`) stored in every valid shared-memory header.
 const SHM_MAGIC: u32 = 0x5348_4D31;
 /// Wire-format version of [`ShmHeader`].
-const SHM_VERSION: u8 = 1;
+const SHM_VERSION: u8 = 2;
 
 /// Lock mode tag for [`LockedSharedMemory`].
 const MODE_LOCKED: u8 = 1;
@@ -182,12 +190,14 @@ struct ShmHeader {
     reader_count: AtomicU32,
     slot_capacity: AtomicU64,
     data_len: AtomicU64,
+    sem_id: AtomicU64,
+    _pad_tail: [u8; 8],
 }
 
-/// Size of the internal shared-memory header in bytes (32 bytes).
+/// Size of the internal shared-memory header in bytes (48 bytes).
 pub const HEADER_SIZE: usize = std::mem::size_of::<ShmHeader>();
 
-const _: () = assert!(HEADER_SIZE == 32);
+const _: () = assert!(HEADER_SIZE == 48);
 const _: () = assert!(std::mem::align_of::<ShmHeader>() == 16);
 
 /// Payload serialization format recorded in the shared-memory header.
@@ -339,10 +349,92 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Builds a POSIX semaphore name guaranteed to be 23 bytes long (`<= 31` for macOS).
-fn derive_sem_name(mmap_path: &str, suffix: char) -> String {
-    let hash = fnv1a_64(mmap_path.as_bytes());
-    format!("/shm_{hash:016x}_{suffix}")
+/// Resolves the canonical filesystem path for a shared-memory file that is
+/// about to be created (its parent directory must already exist).
+///
+/// Storing the canonical path on the creator ensures `Drop` always removes the
+/// exact backing file it created even if the process later changes its working
+/// directory.
+fn canonical_create_path(mmap_path: &str) -> Result<PathBuf, ShmError> {
+    let path = Path::new(mmap_path);
+    let Some(file_name) = path.file_name() else {
+        return Err(ShmError::Io {
+            context: format!("invalid shared memory file path {mmap_path}"),
+            source: io::Error::from(io::ErrorKind::InvalidInput),
+        });
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|source| ShmError::Io {
+        context: format!("unable to canonicalize parent directory for {mmap_path}"),
+        source,
+    })?;
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Generates a unique 64-bit semaphore instance identifier by mixing the
+/// canonical path, process ID, monotonic per-process nonce, and current time.
+fn generate_sem_id(canonical_path: &Path) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = fnv1a_64(canonical_path.as_os_str().as_bytes());
+    let pid = u64::from(std::process::id());
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed) as u64;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+
+    for word in [pid, nonce, nanos] {
+        for b in word.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+/// Builds a POSIX semaphore name guaranteed to be 23 bytes long (`<= 31` for macOS)
+/// from a 64-bit semaphore instance ID stored in [`ShmHeader`].
+fn format_sem_name(sem_id: u64, suffix: char) -> String {
+    format!("/shm_{sem_id:016x}_{suffix}")
+}
+
+/// Best-effort read of `(lock_mode, sem_id)` from an existing v2 backing file
+/// so `create_or_replace` can unlink orphaned semaphores left behind by a
+/// crashed previous creator.
+fn try_read_existing_sem_id(path: &Path) -> Option<(u8, u64)> {
+    let mut file = OpenOptions::new().read(true).open(path).ok()?;
+    let mut buf = [0u8; HEADER_SIZE];
+    file.read_exact(&mut buf).ok()?;
+
+    let magic = u32::from_ne_bytes(buf.get(0..4)?.try_into().ok()?);
+    let version = *buf.get(4)?;
+    let lock_mode = *buf.get(5)?;
+    let sem_id = u64::from_ne_bytes(buf.get(32..40)?.try_into().ok()?);
+
+    if magic == SHM_MAGIC && version == SHM_VERSION {
+        Some((lock_mode, sem_id))
+    } else {
+        None
+    }
+}
+
+/// Best-effort `sem_unlink` for orphaned semaphores of a replaced segment.
+fn unlink_orphaned_semaphores(lock_mode: u8, sem_id: u64) {
+    let suffixes: &[char] = match lock_mode {
+        MODE_LOCKED => &['l'],
+        MODE_RW_LOCKED => &['t', 'r', 'm'],
+        _ => return,
+    };
+    for &suffix in suffixes {
+        let name = format_sem_name(sem_id, suffix);
+        if let Ok(cstr) = validate_sem_name(&name) {
+            unsafe {
+                let _ = sem_unlink(cstr.as_ptr());
+            }
+        }
+    }
 }
 
 /// Validates POSIX named-semaphore naming constraints across Linux and macOS.
@@ -436,9 +528,7 @@ pub struct SemaphoreGuard<'a> {
 
 impl Drop for SemaphoreGuard<'_> {
     fn drop(&mut self) {
-        if let Err(err) = self.sem.post() {
-            eprintln!("Warning: semaphore post in guard drop failed: {err}");
-        }
+        let _ = self.sem.post();
     }
 }
 
@@ -665,14 +755,10 @@ impl Semaphore {
 impl Drop for Semaphore {
     fn drop(&mut self) {
         unsafe {
-            if sem_close(self.id) == -1 {
-                let err = io::Error::last_os_error();
-                eprintln!("Warning: sem_close failed for {}: {err}", self.name);
-            }
+            let _ = sem_close(self.id);
 
-            if self.creator && sem_unlink(self.name_cstr.as_ptr()) == -1 {
-                let err = io::Error::last_os_error();
-                eprintln!("Warning: sem_unlink failed for {}: {err}", self.name);
+            if self.creator {
+                let _ = sem_unlink(self.name_cstr.as_ptr());
             }
         }
     }
@@ -751,7 +837,8 @@ struct MmapRegion {
     mapped_size: usize,
     slot_capacity: usize,
     slot_stride: usize,
-    path: String,
+    sem_id: u64,
+    path: PathBuf,
     is_creator: bool,
 }
 
@@ -766,16 +853,19 @@ impl MmapRegion {
     /// Expects the caller to have created the corresponding semaphores **first**
     /// so readers never observe a published file whose semaphores do not yet exist.
     fn create_published(
-        mmap_path: &str,
+        canonical_path: &Path,
         capacity: usize,
         lock_mode: u8,
+        sem_id: u64,
         replace: bool,
     ) -> Result<Self, ShmError> {
         let (slot_stride, total_size) = compute_layout(capacity)?;
 
         let pid = std::process::id();
         let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = format!("{mmap_path}.tmp.{pid}.{nonce}");
+        let mut tmp_os = canonical_path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{pid}.{nonce}"));
+        let tmp_path = PathBuf::from(tmp_os);
 
         let file = OpenOptions::new()
             .read(true)
@@ -784,14 +874,17 @@ impl MmapRegion {
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|source| ShmError::Io {
-                context: format!("unable to create temporary shared memory file {tmp_path}"),
+                context: format!(
+                    "unable to create temporary shared memory file {}",
+                    tmp_path.display()
+                ),
                 source,
             })?;
 
         if let Err(source) = file.set_len(total_size as u64) {
             let _ = remove_file(&tmp_path);
             return Err(ShmError::Io {
-                context: format!("unable to set file size for {tmp_path}"),
+                context: format!("unable to set file size for {}", tmp_path.display()),
                 source,
             });
         }
@@ -808,7 +901,7 @@ impl MmapRegion {
         };
 
         if addr == MAP_FAILED {
-            let err = last_os_err(format!("failed to map memory {tmp_path}"));
+            let err = last_os_err(format!("failed to map memory {}", tmp_path.display()));
             let _ = remove_file(&tmp_path);
             return Err(err);
         }
@@ -828,6 +921,8 @@ impl MmapRegion {
                     reader_count: AtomicU32::new(0),
                     slot_capacity: AtomicU64::new(capacity as u64),
                     data_len: AtomicU64::new(0),
+                    sem_id: AtomicU64::new(sem_id),
+                    _pad_tail: [0; 8],
                 },
             );
         }
@@ -838,9 +933,9 @@ impl MmapRegion {
         // - `replace == true`: `rename` atomically swaps in the new inode without
         //   truncating any old inode in place (preventing `SIGBUS` in old mappings).
         let publish_res = if replace {
-            rename(&tmp_path, mmap_path)
+            rename(&tmp_path, canonical_path)
         } else {
-            let link_res = hard_link(&tmp_path, mmap_path);
+            let link_res = hard_link(&tmp_path, canonical_path);
             let _ = remove_file(&tmp_path);
             link_res
         };
@@ -851,7 +946,10 @@ impl MmapRegion {
             }
             let _ = remove_file(&tmp_path);
             return Err(ShmError::Io {
-                context: format!("unable to publish shared memory file {mmap_path}"),
+                context: format!(
+                    "unable to publish shared memory file {}",
+                    canonical_path.display()
+                ),
                 source,
             });
         }
@@ -861,7 +959,8 @@ impl MmapRegion {
             mapped_size: total_size,
             slot_capacity: capacity,
             slot_stride,
-            path: mmap_path.to_string(),
+            sem_id,
+            path: canonical_path.to_path_buf(),
             is_creator: true,
         })
     }
@@ -887,7 +986,7 @@ impl MmapRegion {
         if actual_len <= HEADER_SIZE as u64 {
             return Err(ShmError::FileTooSmall {
                 actual: actual_len,
-                required: HEADER_SIZE + 32,
+                required: HEADER_SIZE.saturating_add(32),
             });
         }
 
@@ -917,7 +1016,8 @@ impl MmapRegion {
             mapped_size,
             slot_capacity: 0,
             slot_stride: 0,
-            path: mmap_path.to_string(),
+            sem_id: 0,
+            path: PathBuf::from(mmap_path),
             is_creator: false,
         };
 
@@ -949,16 +1049,23 @@ impl MmapRegion {
             });
         }
 
+        let sem_id = hdr.sem_id.load(Ordering::Acquire);
         region.ensure_open()?;
 
         region.slot_capacity = slot_capacity;
         region.slot_stride = slot_stride;
+        region.sem_id = sem_id;
         Ok(region)
     }
 
     #[inline]
     fn capacity(&self) -> usize {
         self.slot_capacity
+    }
+
+    #[inline]
+    fn sem_id(&self) -> u64 {
+        self.sem_id
     }
 
     /// Safe shared reference to the atomic header (every mutable field is an `Atomic*`).
@@ -1177,16 +1284,11 @@ impl MmapRegion {
 impl Drop for MmapRegion {
     fn drop(&mut self) {
         unsafe {
-            if munmap(self.ptr.cast(), self.mapped_size) == -1 {
-                let err = io::Error::last_os_error();
-                eprintln!("Warning: munmap failed on {}: {err}", self.path);
-            }
+            let _ = munmap(self.ptr.cast(), self.mapped_size);
         }
 
-        if self.is_creator
-            && let Err(err) = remove_file(&self.path)
-        {
-            eprintln!("Warning: failed to remove {}: {err}", self.path);
+        if self.is_creator {
+            let _ = remove_file(&self.path);
         }
     }
 }
@@ -1244,19 +1346,39 @@ impl LockedSharedMemory {
     fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         // Validate capacity before touching OS resources.
         let _ = compute_layout(capacity)?;
+        let canonical_path = canonical_create_path(mmap_path)?;
 
-        if !replace && std::path::Path::new(mmap_path).exists() {
+        if !replace && std::fs::symlink_metadata(&canonical_path).is_ok() {
             return Err(ShmError::Io {
-                context: format!("shared memory file {mmap_path} already exists"),
+                context: format!(
+                    "shared memory file {} already exists",
+                    canonical_path.display()
+                ),
                 source: io::Error::from(io::ErrorKind::AlreadyExists),
             });
         }
 
-        // Create semaphore FIRST so that as soon as `mmap_path` appears on disk,
-        // `open()` is guaranteed to find its semaphore.
-        let sem_name = derive_sem_name(mmap_path, 'l');
-        let semaphore = Semaphore::create_inner(&sem_name, 1, replace)?;
-        let region = MmapRegion::create_published(mmap_path, capacity, MODE_LOCKED, replace)?;
+        let old_sem = if replace {
+            try_read_existing_sem_id(&canonical_path)
+        } else {
+            None
+        };
+
+        // Create semaphore FIRST with a fresh unique `sem_id` so that as soon as
+        // `mmap_path` appears on disk, `open()` reads `sem_id` from the header
+        // and is guaranteed to find its semaphore without colliding with any
+        // previous instance.
+        let sem_id = generate_sem_id(&canonical_path);
+        let sem_name = format_sem_name(sem_id, 'l');
+        let semaphore = Semaphore::create_inner(&sem_name, 1, false)?;
+        let region =
+            MmapRegion::create_published(&canonical_path, capacity, MODE_LOCKED, sem_id, replace)?;
+
+        if let Some((old_mode, old_id)) = old_sem
+            && old_id != sem_id
+        {
+            unlink_orphaned_semaphores(old_mode, old_id);
+        }
 
         Ok(Self { region, semaphore })
     }
@@ -1273,7 +1395,7 @@ impl LockedSharedMemory {
     /// * [`ShmError::Closed`] if the creator has already closed the segment.
     pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
         let region = MmapRegion::open(mmap_path, MODE_LOCKED)?;
-        let sem_name = derive_sem_name(mmap_path, 'l');
+        let sem_name = format_sem_name(region.sem_id(), 'l');
         let semaphore = Semaphore::open(&sem_name)?;
 
         Ok(Self { region, semaphore })
@@ -1512,10 +1634,8 @@ impl Drop for RwReadGuard<'_> {
         if let Ok(_rc_guard) = self.shm.rc_mutex.lock() {
             let hdr = self.shm.region.header();
             let prev = hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1
-                && let Err(err) = self.shm.resource.post()
-            {
-                eprintln!("Warning: failed to release resource semaphore: {err}");
+            if prev == 1 {
+                let _ = self.shm.resource.post();
             }
         }
     }
@@ -1554,19 +1674,43 @@ impl RWLockedSharedMemory {
 
     fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         let _ = compute_layout(capacity)?;
+        let canonical_path = canonical_create_path(mmap_path)?;
 
-        if !replace && std::path::Path::new(mmap_path).exists() {
+        if !replace && std::fs::symlink_metadata(&canonical_path).is_ok() {
             return Err(ShmError::Io {
-                context: format!("shared memory file {mmap_path} already exists"),
+                context: format!(
+                    "shared memory file {} already exists",
+                    canonical_path.display()
+                ),
                 source: io::Error::from(io::ErrorKind::AlreadyExists),
             });
         }
 
-        // Create all semaphores BEFORE publishing `mmap_path` on disk.
-        let turnstile = Semaphore::create_inner(&derive_sem_name(mmap_path, 't'), 1, replace)?;
-        let resource = Semaphore::create_inner(&derive_sem_name(mmap_path, 'r'), 1, replace)?;
-        let rc_mutex = Semaphore::create_inner(&derive_sem_name(mmap_path, 'm'), 1, replace)?;
-        let region = MmapRegion::create_published(mmap_path, capacity, MODE_RW_LOCKED, replace)?;
+        let old_sem = if replace {
+            try_read_existing_sem_id(&canonical_path)
+        } else {
+            None
+        };
+
+        // Create all semaphores BEFORE publishing `mmap_path` on disk using a
+        // fresh unique `sem_id` stored in the header.
+        let sem_id = generate_sem_id(&canonical_path);
+        let turnstile = Semaphore::create_inner(&format_sem_name(sem_id, 't'), 1, false)?;
+        let resource = Semaphore::create_inner(&format_sem_name(sem_id, 'r'), 1, false)?;
+        let rc_mutex = Semaphore::create_inner(&format_sem_name(sem_id, 'm'), 1, false)?;
+        let region = MmapRegion::create_published(
+            &canonical_path,
+            capacity,
+            MODE_RW_LOCKED,
+            sem_id,
+            replace,
+        )?;
+
+        if let Some((old_mode, old_id)) = old_sem
+            && old_id != sem_id
+        {
+            unlink_orphaned_semaphores(old_mode, old_id);
+        }
 
         Ok(Self {
             region,
@@ -1588,9 +1732,10 @@ impl RWLockedSharedMemory {
     /// * [`ShmError::Closed`] if the creator has already closed the segment.
     pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
         let region = MmapRegion::open(mmap_path, MODE_RW_LOCKED)?;
-        let turnstile = Semaphore::open(&derive_sem_name(mmap_path, 't'))?;
-        let resource = Semaphore::open(&derive_sem_name(mmap_path, 'r'))?;
-        let rc_mutex = Semaphore::open(&derive_sem_name(mmap_path, 'm'))?;
+        let sem_id = region.sem_id();
+        let turnstile = Semaphore::open(&format_sem_name(sem_id, 't'))?;
+        let resource = Semaphore::open(&format_sem_name(sem_id, 'r'))?;
+        let rc_mutex = Semaphore::open(&format_sem_name(sem_id, 'm'))?;
 
         Ok(Self {
             region,
@@ -2329,5 +2474,132 @@ mod tests {
         drop(guard);
         assert!(sem.try_wait_for(Duration::MAX).unwrap());
         sem.post().unwrap();
+    }
+
+    #[test]
+    fn canonical_path_variants_share_semaphores() {
+        let path = unique_path("canon_sem");
+        let file_name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+
+        // LockedSharedMemory
+        {
+            let creator = LockedSharedMemory::create(&path, 64).unwrap();
+            creator.write_bytes(b"via-canon").unwrap();
+
+            // Redundant separators and `.` segments resolve to the same semaphores.
+            let redundant_path = format!("/tmp//./{file_name}");
+            let via_redundant = LockedSharedMemory::open(&redundant_path).unwrap();
+            assert_eq!(
+                via_redundant.read_bytes().unwrap().as_deref(),
+                Some(&b"via-canon"[..])
+            );
+
+            // Symlink pointing to the backing file resolves to the same semaphores.
+            let symlink_path = format!("{path}.symlink");
+            let _ = remove_file(&symlink_path);
+            std::os::unix::fs::symlink(&path, &symlink_path).unwrap();
+            let via_symlink = LockedSharedMemory::open(&symlink_path).unwrap();
+            assert_eq!(
+                via_symlink.read_bytes().unwrap().as_deref(),
+                Some(&b"via-canon"[..])
+            );
+            let _ = remove_file(&symlink_path);
+
+            // Hard link pointing to the same inode reads `sem_id` directly from ShmHeader.
+            let hardlink_path = format!("{path}.hardlink");
+            let _ = remove_file(&hardlink_path);
+            hard_link(&path, &hardlink_path).unwrap();
+            let via_hardlink = LockedSharedMemory::open(&hardlink_path).unwrap();
+            assert_eq!(
+                via_hardlink.read_bytes().unwrap().as_deref(),
+                Some(&b"via-canon"[..])
+            );
+            via_hardlink.write_bytes(b"from-hardlink").unwrap();
+            assert_eq!(
+                creator.read_bytes().unwrap().as_deref(),
+                Some(&b"from-hardlink"[..])
+            );
+            let _ = remove_file(&hardlink_path);
+
+            // On macOS, `/tmp` is a symlink to `/private/tmp`.
+            #[cfg(target_os = "macos")]
+            {
+                let private_path = format!("/private/tmp/{file_name}");
+                let via_private = LockedSharedMemory::open(&private_path).unwrap();
+                assert_eq!(
+                    via_private.read_bytes().unwrap().as_deref(),
+                    Some(&b"from-hardlink"[..])
+                );
+            }
+        }
+
+        // RWLockedSharedMemory
+        {
+            let rw_path = unique_path("canon_sem_rw");
+            let rw_name = Path::new(&rw_path).file_name().unwrap().to_str().unwrap();
+            let creator = RWLockedSharedMemory::create(&rw_path, 64).unwrap();
+            creator.write_bytes(b"rw-canon").unwrap();
+
+            let redundant_path = format!("/tmp//./{rw_name}");
+            let via_redundant = RWLockedSharedMemory::open(&redundant_path).unwrap();
+            assert_eq!(
+                via_redundant.read_bytes().unwrap().as_deref(),
+                Some(&b"rw-canon"[..])
+            );
+
+            let hardlink_path = format!("{rw_path}.hardlink");
+            let _ = remove_file(&hardlink_path);
+            hard_link(&rw_path, &hardlink_path).unwrap();
+            let via_hardlink = RWLockedSharedMemory::open(&hardlink_path).unwrap();
+            assert_eq!(
+                via_hardlink.read_bytes().unwrap().as_deref(),
+                Some(&b"rw-canon"[..])
+            );
+            let _ = remove_file(&hardlink_path);
+
+            #[cfg(target_os = "macos")]
+            {
+                let private_path = format!("/private/tmp/{rw_name}");
+                let via_private = RWLockedSharedMemory::open(&private_path).unwrap();
+                assert_eq!(
+                    via_private.read_bytes().unwrap().as_deref(),
+                    Some(&b"rw-canon"[..])
+                );
+                via_private.write_bytes(b"from-private").unwrap();
+                assert_eq!(
+                    via_redundant.read_bytes().unwrap().as_deref(),
+                    Some(&b"from-private"[..])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_or_replace_assigns_fresh_sem_id_without_split_brain() {
+        let path = unique_path("replace_fresh_sem_id");
+        let old_creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+        let old_reader = RWLockedSharedMemory::open(&path).unwrap();
+        old_creator.write_bytes(b"old-instance").unwrap();
+
+        let new_creator = RWLockedSharedMemory::create_or_replace(&path, 64).unwrap();
+        let new_reader = RWLockedSharedMemory::open(&path).unwrap();
+        new_creator.write_bytes(b"new-instance").unwrap();
+
+        assert_ne!(old_creator.region.sem_id(), new_creator.region.sem_id());
+        assert_eq!(
+            old_reader.read_bytes().unwrap().as_deref(),
+            Some(&b"old-instance"[..])
+        );
+        assert_eq!(
+            new_reader.read_bytes().unwrap().as_deref(),
+            Some(&b"new-instance"[..])
+        );
+
+        drop(old_creator);
+        assert!(matches!(old_reader.read_bytes(), Err(ShmError::Closed)));
+        assert_eq!(
+            new_reader.read_bytes().unwrap().as_deref(),
+            Some(&b"new-instance"[..])
+        );
     }
 }

@@ -11,15 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit tests verifying `ShmError::Closed` on writes and `open()` after creator drop across raw bytes, `postcard`, and `rkyv` (`write_after_creator_drop_returns_closed_and_preserves_closed_state`, `postcard_write_after_creator_drop_returns_closed`, `rkyv_write_after_creator_drop_returns_closed`, `publish_slot_and_open_reject_closed_segment`).
 - Unit test verifying extreme semaphore timeouts (`Duration::MAX`, `Duration::ZERO`) do not panic (`semaphore_extreme_timeouts_do_not_panic`).
 - Multi-process integration test `multiprocess_writer_and_reader_stop_on_creator_close` ensuring concurrent peer writers and readers terminate cleanly when the creator drops the segment.
-- Crate-level lint guard `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing))]` to keep non-test library code panic-free.
+- Unit tests `canonical_path_variants_share_semaphores` and `create_or_replace_assigns_fresh_sem_id_without_split_brain` verifying symlinks, hard links, redundant paths, macOS `/tmp` vs `/private/tmp`, and split-brain-free replacement.
+- Crate-level lint guard `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::print_stdout, clippy::print_stderr))]` to keep non-test library code panic-free and free of stdout/stderr output.
 
 ### Changed
+- Bumped on-disk header format to `SHM_VERSION = 2` (`HEADER_SIZE = 48` bytes, 16-byte aligned) to store a unique 64-bit `sem_id` directly in `ShmHeader`; `open()` now reads `sem_id` from the header (supporting symlinks, hard links, relative paths, and container bind-mounts without path re-hashing), and `create_or_replace()` allocates a fresh `sem_id` while best-effort unlinking the replaced segment's orphaned semaphores.
 - Raised minimum supported Rust version (MSRV) to **1.88** and migrated the crate to **Rust Edition 2024** (explicit `unsafe` blocks inside `unsafe fn` and `let`-chains).
 - Removed custom `rustfmt.toml` (`max_width = 70`) and formatted the codebase with standard Edition 2024 `cargo fmt`.
+- Removed all `eprintln!` calls from library `Drop` implementations (`SemaphoreGuard`, `Semaphore`, `MmapRegion`, `RwReadGuard`).
 - Marked `ShmError` as `#[non_exhaustive]` so new error variants can be introduced in future releases without breaking downstream `match` expressions.
 - Updated `# Errors` documentation on `open`, `write_bytes`, `write`, and `write_rkyv` to document `ShmError::Closed`.
 
 ### Fixed
+- Eliminated path-hashing mismatches between creators and readers by storing `sem_id` in `ShmHeader`, and switched `create()` existence checks to `symlink_metadata`.
 - Prevented writes on a closed shared memory segment from succeeding or overwriting `STATE_CLOSED` back to `STATE_READY`; `publish_slot` now enforces `STATE_CLOSED` as strictly terminal via `compare_exchange_weak`, and `open()` rejects already-closed segments with `ShmError::Closed`.
 - Prevented potential runtime panics in `Semaphore::try_wait_for` and `RWLockedSharedMemory::try_lock_write_for` on large timeouts (e.g., `Duration::MAX`) by using `Instant::checked_add`, `saturating_duration_since`, and `saturating_mul`.
 - Replaced unchecked slice indexing and arithmetic in non-test library paths (`validate_sem_name`, `RkyvSlotWriter::write`, `write_payload_bytes`, `write_postcard`, `compute_layout`, `slot_offset`, `inactive_slot_mut`) with panic-free equivalents (`strip_prefix`, `get_mut`, `checked_*`, `saturating_*`).
