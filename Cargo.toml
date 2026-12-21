@@ -12,6 +12,7 @@ exclude = ["log", ".tokensave", "code_review.md"]
 readme = "README.md"
 repository = "https://github.com/AlfredWeirich/shmlock"
 # homepage = "https://github.com/AlfredWeirich/shmlock"
+documentation = "https://docs.rs/shmlock"
 
 [package.metadata.docs.rs]
 all-features = true
