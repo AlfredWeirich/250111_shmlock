@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+### Changed
+- Changed default Cargo features from `default = ["postcard"]` to `default = []` so both serialization backends (`postcard` and `rkyv`) are opt-in and raw-byte / `Semaphore` users get minimal dependencies (`libc`, `thiserror`) out of the box.
+- Added explicit `documentation = "https://docs.rs/shmlock"` metadata in `Cargo.toml`.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
@@ -55,7 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Common `ShmError` error enum and `PayloadFormat` format tracking with mode and format mismatch validation.
 - Runnable examples (`shm_writer`, `shm_reader`, `rwshm_writer`, `rwshm_reader`, `rkyv_zero_copy`, `tst_sem`) and multi-process IPC integration tests (`tests/multiprocess_ipc.rs`).
 
-[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/AlfredWeirich/shmlock/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.1
 [0.2.0]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.0

@@ -68,13 +68,14 @@
 //!   termination.
 //!
 //! # Cargo Features
-//! - `postcard` *(enabled by default)*: compact `serde`-based serialization
-//!   directly into/from the mapped memory slice without intermediate heap
-//!   allocations.
-//! - `rkyv`: zero-copy deserialization (`LockedSharedMemory::with_rkyv`,
-//!   `RWLockedSharedMemory::with_rkyv`) as well as owned read/write helpers.
-//! - With `--no-default-features`, raw byte access (`write_bytes`,
-//!   `read_bytes`, `with_bytes`) remains available with minimal dependencies.
+//! - **Default (`default = []`)**: raw byte access (`write_bytes`,
+//!   `read_bytes`, `with_bytes`) and [`Semaphore`] with minimal dependencies
+//!   (`libc`, `thiserror`).
+//! - `postcard` *(optional)*: compact `serde`-based serialization directly
+//!   into/from the mapped memory slice without intermediate heap allocations.
+//! - `rkyv` *(optional)*: zero-copy deserialization
+//!   (`LockedSharedMemory::with_rkyv`, `RWLockedSharedMemory::with_rkyv`) as
+//!   well as owned read/write helpers.
 //!
 //! # Quick Start
 //!
@@ -92,7 +93,7 @@
 //! # Ok::<(), shmlock::ShmError>(())
 //! ```
 //!
-//! Using `postcard` (default feature):
+//! Using `postcard` (requires the `postcard` feature):
 //!
 //! ```
 //! # #[cfg(feature = "postcard")]

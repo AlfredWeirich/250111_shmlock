@@ -14,8 +14,8 @@ Double-buffered POSIX shared memory for Rust with inter-process synchronization 
 
 - **Double-buffered slots:** Every backing file contains a 48-byte atomic header followed by two 16-byte-aligned payload slots. Writers serialize directly into the inactive slot and flip the active slot only on success, so failed writes (such as `ShmError::BufferTooSmall`) leave the previously published message intact.
 - **Zero-copy & low-overhead serialization:**
-  - Raw byte slices (`write_bytes`, `read_bytes`, `with_bytes`) with zero extra dependencies when using `--no-default-features`.
-  - **`postcard`** *(default feature)*: compact `serde` serialization directly into and from mapped memory without intermediate heap allocations.
+  - **Raw byte slices** *(default, `default = []`)*: `write_bytes`, `read_bytes`, and `with_bytes` with minimal dependencies (`libc`, `thiserror`).
+  - **`postcard`** *(optional feature)*: compact `serde` serialization directly into and from mapped memory without intermediate heap allocations.
   - **`rkyv`** *(optional feature)*: direct-to-slot archiving into 16-byte-aligned slots with `bytecheck`-validated zero-copy reads (`with_rkyv`) and owned deserialization (`read_rkyv`).
 - **Atomic publication:** Semaphores are created *before* the initialized backing file is atomically linked (`hard_link`) or replaced (`rename`) at the target path, eliminating startup `ENOENT` races and avoiding `SIGBUS` when replacing stale segments.
 - **macOS, Linux & container compatible:** Each segment stores a unique 64-bit `sem_id` in its header and derives short POSIX semaphore names (`/shm_<16-hex>_<suffix>`, 23 bytes), staying well below macOS's 31-byte `PSEMNAMLEN` limit and working across symlinks, hard links, relative paths, and container bind-mounts.
@@ -29,34 +29,34 @@ Supported platforms: **Linux** and **macOS** (POSIX `mmap` + named semaphores).
 Add `shmlock` to your `Cargo.toml`:
 
 ```toml
-# Default: includes `postcard` (serde-based serialization)
+# Default (`default = []`): raw bytes + Semaphore only (minimal dependencies)
 [dependencies]
 shmlock = "0.3"
-serde = { version = "1.0", features = ["derive"] }
 ```
 
 ### Cargo Features
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `postcard` | Yes | Enables `write` and `read` using `postcard` + `serde`. |
+| *(none)* | Yes | Raw byte API (`write_bytes`, `read_bytes`, `with_bytes`) and `Semaphore` with minimal dependencies (`libc`, `thiserror`). |
+| `postcard` | No | Enables `write` and `read` using `postcard` + `serde`. |
 | `rkyv` | No | Enables `write_rkyv`, `with_rkyv` (zero-copy), and `read_rkyv`. |
-| *(none)* | — | Raw byte API (`write_bytes`, `read_bytes`, `with_bytes`) and `Semaphore` with minimal dependencies (`libc`, `thiserror`). |
 
 ```toml
-# Zero-copy rkyv support (in addition to default postcard)
+# With `postcard` (serde-based serialization)
+[dependencies]
+shmlock = { version = "0.3", features = ["postcard"] }
+serde = { version = "1.0", features = ["derive"] }
+
+# With `rkyv` (zero-copy deserialization)
 [dependencies]
 shmlock = { version = "0.3", features = ["rkyv"] }
 rkyv = "0.8"
-
-# Raw bytes + Semaphore only (no serialization crates)
-[dependencies]
-shmlock = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start
 
-### 1. Reader-Writer Shared Memory with `postcard` (Default Feature)
+### 1. Reader-Writer Shared Memory with `postcard` (`features = ["postcard"]`)
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -219,7 +219,7 @@ The [`examples/`](examples/) directory contains runnable programs demonstrating 
 ### 1. Exclusive IPC: `shm_writer` & `shm_reader`
 
 - **Files:** [`examples/shm_writer.rs`](examples/shm_writer.rs), [`examples/shm_reader.rs`](examples/shm_reader.rs)
-- **Required feature:** `postcard` *(enabled by default)*
+- **Required feature:** `postcard`
 - **What it demonstrates:** Inter-process communication between a single producer process and a consumer process using `LockedSharedMemory` (exclusive semaphore lock) and `postcard` serialization over `/tmp/shared_memory` (1024-byte slot capacity).
   - `shm_writer` creates (or replaces) the segment, waits 1 second for a reader to attach, and then publishes 300 `MyStruct` messages spaced 10 ms apart.
   - `shm_reader` opens `/tmp/shared_memory` and loops continuously, reading `MyStruct` values and verifying an invariant (`(a * 11) % 10 == b`) to demonstrate that readers never observe torn or partial writes. It backs off briefly on `Ok(None)` (segment empty) and exits cleanly on `Err(ShmError::Closed)` when `shm_writer` finishes and drops its handle.
@@ -228,16 +228,16 @@ Run them in two separate terminals:
 
 ```bash
 # Terminal 1 (start the writer first so the segment is created)
-cargo run --example shm_writer
+cargo run --example shm_writer --features postcard
 
 # Terminal 2 (start the reader within ~1s while the writer is running)
-cargo run --example shm_reader
+cargo run --example shm_reader --features postcard
 ```
 
 ### 2. Multi-Threaded Writer & Multiple Concurrent Readers: `rwshm_writer` & `rwshm_reader`
 
 - **Files:** [`examples/rwshm_writer.rs`](examples/rwshm_writer.rs), [`examples/rwshm_reader.rs`](examples/rwshm_reader.rs)
-- **Required feature:** `postcard` *(enabled by default)*
+- **Required feature:** `postcard`
 - **What it demonstrates:** Concurrent multi-threaded writing and multi-process reading using `RWLockedSharedMemory`.
   - `rwshm_writer` creates `/tmp/shared_memory` (1024-byte capacity), wraps the handle in an `Arc<RWLockedSharedMemory>`, and spawns **4 writer threads**. Each thread writes 100 `MyStruct` messages with randomized delays (100–1500 ms), synchronizing safely both across threads within the writer process and against external reader processes.
   - `rwshm_reader` takes an optional CLI argument for its display name (defaulting to `Reader_default`), opens `/tmp/shared_memory`, and polls `read::<MyStruct>()` with randomized delays (300–1600 ms). Multiple `rwshm_reader` instances can run simultaneously without blocking one another, while verifying data integrity and terminating cleanly once `rwshm_writer` exits (`ShmError::Closed`).
@@ -246,13 +246,13 @@ Run the writer and one or more readers in separate terminals:
 
 ```bash
 # Terminal 1
-cargo run --example rwshm_writer
+cargo run --example rwshm_writer --features postcard
 
 # Terminal 2
-cargo run --example rwshm_reader -- 1
+cargo run --example rwshm_reader --features postcard -- 1
 
 # Terminal 3 (optional second concurrent reader)
-cargo run --example rwshm_reader -- 2
+cargo run --example rwshm_reader --features postcard -- 2
 ```
 
 ### 3. Zero-Copy Deserialization: `rkyv_zero_copy`

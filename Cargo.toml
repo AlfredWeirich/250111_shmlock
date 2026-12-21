@@ -1,6 +1,6 @@
 [package]
 name = "shmlock"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Alfred Weirich"]
@@ -18,7 +18,7 @@ documentation = "https://docs.rs/shmlock"
 all-features = true
 
 [features]
-default = ["postcard"]
+default = []
 postcard = ["dep:postcard", "dep:serde"]
 rkyv = ["dep:rkyv"]
 
