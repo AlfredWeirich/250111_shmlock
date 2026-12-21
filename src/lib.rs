@@ -35,7 +35,7 @@
 //! |  - active_slot, format       |                            |                            |
 //! |  - reader_count              |                            |                            |
 //! |  - slot_capacity, data_len   |                            |                            |
-//! |  - sem_id (64-bit instance)  |                            |                            |
+//! |  - sem_id, generation        |                            |                            |
 //! +------------------------------+----------------------------+----------------------------+
 //! ```
 //!
@@ -195,7 +195,7 @@ struct ShmHeader {
     slot_capacity: AtomicU64,
     data_len: AtomicU64,
     sem_id: AtomicU64,
-    _pad_tail: [u8; 8],
+    generation: AtomicU64,
 }
 
 /// Size of the internal shared-memory header in bytes (48 bytes).
@@ -319,6 +319,13 @@ pub enum ShmError {
     /// The creator has dropped and closed the shared memory segment.
     #[error("shared memory segment has been closed by its creator")]
     Closed,
+
+    /// Timed out waiting to acquire a shared memory lock.
+    #[error("timed out acquiring shared memory lock after {timeout:?}")]
+    Timeout {
+        /// Maximum duration waited before timing out.
+        timeout: Duration,
+    },
 
     /// Operation is not supported on the current operating system.
     #[error("unsupported on this platform: {0}")]
@@ -937,7 +944,7 @@ impl MmapRegion {
                     slot_capacity: AtomicU64::new(capacity as u64),
                     data_len: AtomicU64::new(0),
                     sem_id: AtomicU64::new(sem_id),
-                    _pad_tail: [0; 8],
+                    generation: AtomicU64::new(0),
                 },
             );
         }
@@ -1086,6 +1093,20 @@ impl MmapRegion {
         self.sem_id
     }
 
+    /// Lock-free load of the monotonically increasing publication generation.
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.header().generation.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check whether the segment is still open and has a generation
+    /// newer than `last_gen`.
+    #[inline]
+    fn has_change(&self, last_gen: u64) -> Result<bool, ShmError> {
+        self.ensure_open()?;
+        Ok(self.generation() != last_gen)
+    }
+
     /// Safe shared reference to the atomic header (every mutable field is an `Atomic*`).
     #[inline]
     fn header(&self) -> &ShmHeader {
@@ -1142,7 +1163,10 @@ impl MmapRegion {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => {
+                            hdr.generation.fetch_add(1, Ordering::Release);
+                            return Ok(());
+                        }
                         Err(actual) => current = actual,
                     }
                 }
@@ -1428,6 +1452,12 @@ impl LockedSharedMemory {
         self.region.capacity()
     }
 
+    fn lock_timeout(&self, timeout: Duration) -> Result<SemaphoreGuard<'_>, ShmError> {
+        self.semaphore
+            .try_lock_for(timeout)?
+            .ok_or(ShmError::Timeout { timeout })
+    }
+
     /// Writes raw bytes into the inactive payload slot and atomically publishes
     /// them as the active message.
     ///
@@ -1600,6 +1630,350 @@ impl LockedSharedMemory {
             return Ok(None);
         };
         let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Writes raw bytes into the inactive payload slot, failing with
+    /// [`ShmError::Timeout`] if the exclusive lock cannot be acquired within
+    /// `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if `bytes.len() > self.capacity()` (the
+    ///   previously published message remains intact).
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    pub fn write_bytes_timeout(&self, bytes: &[u8], timeout: Duration) -> Result<(), ShmError> {
+        let _guard = self.lock_timeout(timeout)?;
+        unsafe { self.region.write_payload_bytes(bytes) }
+    }
+
+    /// Reads raw bytes into a `Vec<u8>`, failing with [`ShmError::Timeout`] if
+    /// the exclusive lock cannot be acquired within `timeout`.
+    ///
+    /// # Returns
+    /// * `Ok(Some(Vec<u8>))` with the latest published payload.
+    /// * `Ok(None)` if the lock was acquired and no message has been written yet.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    pub fn read_bytes_timeout(&self, timeout: Duration) -> Result<Option<Vec<u8>>, ShmError> {
+        self.with_bytes_timeout(timeout, |bytes| bytes.to_vec())
+    }
+
+    /// Provides zero-copy read access to the raw active payload slice while
+    /// holding the exclusive lock, failing with [`ShmError::Timeout`] if the
+    /// lock cannot be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    pub fn with_bytes_timeout<R>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, ShmError> {
+        let _guard = self.lock_timeout(timeout)?;
+        let opt = unsafe { self.region.read_payload_slice(None)? };
+        Ok(opt.map(f))
+    }
+
+    /// Serializes `data` with `postcard` directly into the inactive slot,
+    /// failing with [`ShmError::Timeout`] if the exclusive lock cannot be
+    /// acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if the serialized payload exceeds
+    ///   `self.capacity()`.
+    /// * [`ShmError::Postcard`] for other serialization failures.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "postcard")]
+    pub fn write_timeout<T: Serialize>(&self, data: &T, timeout: Duration) -> Result<(), ShmError> {
+        let _guard = self.lock_timeout(timeout)?;
+        unsafe { self.region.write_postcard(data) }
+    }
+
+    /// Reads and deserializes the active payload using `postcard`, failing with
+    /// [`ShmError::Timeout`] if the exclusive lock cannot be acquired within
+    /// `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `postcard`.
+    /// * [`ShmError::Postcard`] if deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "postcard")]
+    pub fn read_timeout<T>(&self, timeout: Duration) -> Result<Option<T>, ShmError>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let _guard = self.lock_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        else {
+            return Ok(None);
+        };
+        let value = postcard::from_bytes(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Serializes `data` with `rkyv` directly into the inactive 16-byte-aligned
+    /// slot, failing with [`ShmError::Timeout`] if the exclusive lock cannot be
+    /// acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if the archived payload exceeds
+    ///   `self.capacity()`.
+    /// * [`ShmError::Rkyv`] for other archiving errors.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "rkyv")]
+    pub fn write_rkyv_timeout<T>(&self, data: &T, timeout: Duration) -> Result<(), ShmError>
+    where
+        T: for<'a, 'b> rkyv::Serialize<
+                rkyv::api::high::HighSerializer<
+                    RkyvSlotWriter<'b>,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        let _guard = self.lock_timeout(timeout)?;
+        unsafe { self.region.write_rkyv_direct(data) }
+    }
+
+    /// Validates and provides zero-copy access to the archived `rkyv` value
+    /// while holding the exclusive lock, failing with [`ShmError::Timeout`] if
+    /// the lock cannot be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "rkyv")]
+    pub fn with_rkyv_timeout<T, R>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&T::Archived) -> R,
+    ) -> Result<Option<R>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+    {
+        let _guard = self.lock_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        Ok(Some(f(archived)))
+    }
+
+    /// Validates and deserializes an owned `T` using `rkyv`, failing with
+    /// [`ShmError::Timeout`] if the exclusive lock cannot be acquired within
+    /// `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the lock could not be acquired within `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if validation or deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "rkyv")]
+    pub fn read_rkyv_timeout<T>(&self, timeout: Duration) -> Result<Option<T>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    {
+        let _guard = self.lock_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Returns the monotonically increasing publication generation counter
+    /// without acquiring any semaphore lock.
+    ///
+    /// Starts at `0` when the segment is empty and increments by `1` on every
+    /// successful write. Failed writes do not increment the counter.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.region.generation()
+    }
+
+    /// Reads raw bytes into a `Vec<u8>` only if the segment's generation
+    /// differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first: if no new write has occurred since
+    /// `*last_gen`, returns `Ok(None)` without acquiring the semaphore. On a
+    /// successful read, updates `*last_gen` to the generation of the read
+    /// payload.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    pub fn read_bytes_if_changed(&self, last_gen: &mut u64) -> Result<Option<Vec<u8>>, ShmError> {
+        self.with_bytes_if_changed(last_gen, |bytes| bytes.to_vec())
+    }
+
+    /// Provides zero-copy read access to the raw active payload slice only if
+    /// the segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and skips locking when unchanged.
+    /// Updates `*last_gen` only after `f` returns.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    pub fn with_bytes_if_changed<R>(
+        &self,
+        last_gen: &mut u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, ShmError> {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.semaphore.lock()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(None)? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let out = f(slice);
+        *last_gen = current_gen;
+        Ok(Some(out))
+    }
+
+    /// Reads and deserializes the active `postcard` payload only if the
+    /// segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only if
+    /// deserialization succeeds.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `postcard`.
+    /// * [`ShmError::Postcard`] if deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "postcard")]
+    pub fn read_if_changed<T>(&self, last_gen: &mut u64) -> Result<Option<T>, ShmError>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.semaphore.lock()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let value = postcard::from_bytes(slice)?;
+        *last_gen = current_gen;
+        Ok(Some(value))
+    }
+
+    /// Provides validated zero-copy access to the archived `rkyv` payload only
+    /// if the segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only after
+    /// validation and `f` succeed.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "rkyv")]
+    pub fn with_rkyv_if_changed<T, R>(
+        &self,
+        last_gen: &mut u64,
+        f: impl FnOnce(&T::Archived) -> R,
+    ) -> Result<Option<R>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.semaphore.lock()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        let out = f(archived);
+        *last_gen = current_gen;
+        Ok(Some(out))
+    }
+
+    /// Validates and deserializes an owned `T` via `rkyv` only if the segment's
+    /// generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only if
+    /// deserialization succeeds.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if validation or deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the semaphore fails.
+    #[cfg(feature = "rkyv")]
+    pub fn read_rkyv_if_changed<T>(&self, last_gen: &mut u64) -> Result<Option<T>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.semaphore.lock()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        *last_gen = current_gen;
         Ok(Some(value))
     }
 }
@@ -1833,6 +2207,53 @@ impl RWLockedSharedMemory {
         Ok(RwReadGuard { shm: self })
     }
 
+    /// Acquires the exclusive writer lock within `timeout`, returning
+    /// [`ShmError::Timeout`] if the deadline expires.
+    fn lock_write_timeout(&self, timeout: Duration) -> Result<RwWriteGuard<'_>, ShmError> {
+        self.try_lock_write_for(timeout)?
+            .ok_or(ShmError::Timeout { timeout })
+    }
+
+    /// Acquires a shared reader lock within `timeout`, rolling back
+    /// `reader_count` if waiting on `resource` times out or fails.
+    fn lock_read_timeout(&self, timeout: Duration) -> Result<RwReadGuard<'_>, ShmError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let remaining = || match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => timeout,
+        };
+
+        // Pass through the turnstile within the remaining timeout budget.
+        {
+            let Some(_turnstile_guard) = self.turnstile.try_lock_for(remaining())? else {
+                return Err(ShmError::Timeout { timeout });
+            };
+        }
+
+        let Some(_rc_guard) = self.rc_mutex.try_lock_for(remaining())? else {
+            return Err(ShmError::Timeout { timeout });
+        };
+
+        let hdr = self.region.header();
+        let prev = hdr.reader_count.fetch_add(1, Ordering::AcqRel);
+
+        if prev == 0 {
+            match self.resource.try_wait_for(remaining()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
+                    return Err(ShmError::Timeout { timeout });
+                }
+                Err(err) => {
+                    hdr.reader_count.fetch_sub(1, Ordering::AcqRel);
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(RwReadGuard { shm: self })
+    }
+
     /// Writes raw bytes into the inactive payload slot with exclusive writer
     /// synchronization and atomically publishes them.
     ///
@@ -1998,6 +2419,360 @@ impl RWLockedSharedMemory {
             return Ok(None);
         };
         let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Writes raw bytes into the inactive payload slot under an exclusive writer
+    /// lock, failing with [`ShmError::Timeout`] if the lock cannot be acquired
+    /// within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the writer lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if `bytes.len() > self.capacity()` (the
+    ///   previously published message remains intact).
+    /// * [`ShmError::Io`] if acquiring the writer lock fails.
+    pub fn write_bytes_timeout(&self, bytes: &[u8], timeout: Duration) -> Result<(), ShmError> {
+        let _guard = self.lock_write_timeout(timeout)?;
+        unsafe { self.region.write_payload_bytes(bytes) }
+    }
+
+    /// Reads raw bytes into a `Vec<u8>` under a shared read lock, failing with
+    /// [`ShmError::Timeout`] if the lock cannot be acquired within `timeout`.
+    ///
+    /// # Returns
+    /// * `Ok(Some(Vec<u8>))` with the latest published payload.
+    /// * `Ok(None)` if the lock was acquired and no message has been written yet.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the read lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    pub fn read_bytes_timeout(&self, timeout: Duration) -> Result<Option<Vec<u8>>, ShmError> {
+        self.with_bytes_timeout(timeout, |bytes| bytes.to_vec())
+    }
+
+    /// Provides zero-copy read access to the raw active payload slice under a
+    /// shared read lock, failing with [`ShmError::Timeout`] if the lock cannot
+    /// be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the read lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    pub fn with_bytes_timeout<R>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, ShmError> {
+        let _guard = self.lock_read_timeout(timeout)?;
+        let opt = unsafe { self.region.read_payload_slice(None)? };
+        Ok(opt.map(f))
+    }
+
+    /// Serializes `data` with `postcard` directly into the inactive slot under
+    /// an exclusive write lock, failing with [`ShmError::Timeout`] if the lock
+    /// cannot be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the writer lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if the serialized payload exceeds
+    ///   `self.capacity()`.
+    /// * [`ShmError::Postcard`] for other serialization failures.
+    /// * [`ShmError::Io`] if acquiring the writer lock fails.
+    #[cfg(feature = "postcard")]
+    pub fn write_timeout<T: Serialize>(&self, data: &T, timeout: Duration) -> Result<(), ShmError> {
+        let _guard = self.lock_write_timeout(timeout)?;
+        unsafe { self.region.write_postcard(data) }
+    }
+
+    /// Reads and deserializes the active payload using `postcard` under a shared
+    /// read lock, failing with [`ShmError::Timeout`] if the lock cannot be
+    /// acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the read lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `postcard`.
+    /// * [`ShmError::Postcard`] if deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "postcard")]
+    pub fn read_timeout<T>(&self, timeout: Duration) -> Result<Option<T>, ShmError>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let _guard = self.lock_read_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        else {
+            return Ok(None);
+        };
+        let value = postcard::from_bytes(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Serializes `data` with `rkyv` directly into the inactive 16-byte-aligned
+    /// slot under an exclusive write lock, failing with [`ShmError::Timeout`] if
+    /// the lock cannot be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the writer lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::BufferTooSmall`] if the archived payload exceeds
+    ///   `self.capacity()`.
+    /// * [`ShmError::Rkyv`] for other archiving errors.
+    /// * [`ShmError::Io`] if acquiring the writer lock fails.
+    #[cfg(feature = "rkyv")]
+    pub fn write_rkyv_timeout<T>(&self, data: &T, timeout: Duration) -> Result<(), ShmError>
+    where
+        T: for<'a, 'b> rkyv::Serialize<
+                rkyv::api::high::HighSerializer<
+                    RkyvSlotWriter<'b>,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        let _guard = self.lock_write_timeout(timeout)?;
+        unsafe { self.region.write_rkyv_direct(data) }
+    }
+
+    /// Validates and provides zero-copy access to the archived `rkyv` value
+    /// under a shared read lock, failing with [`ShmError::Timeout`] if the lock
+    /// cannot be acquired within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the read lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "rkyv")]
+    pub fn with_rkyv_timeout<T, R>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&T::Archived) -> R,
+    ) -> Result<Option<R>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+    {
+        let _guard = self.lock_read_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        Ok(Some(f(archived)))
+    }
+
+    /// Validates and deserializes an owned `T` using `rkyv` under a shared read
+    /// lock, failing with [`ShmError::Timeout`] if the lock cannot be acquired
+    /// within `timeout`.
+    ///
+    /// # Errors
+    /// * [`ShmError::Timeout`] if the read lock could not be acquired within
+    ///   `timeout`.
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if validation or deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "rkyv")]
+    pub fn read_rkyv_timeout<T>(&self, timeout: Duration) -> Result<Option<T>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    {
+        let _guard = self.lock_read_timeout(timeout)?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        Ok(Some(value))
+    }
+
+    /// Returns the monotonically increasing publication generation counter
+    /// without acquiring any semaphore lock.
+    ///
+    /// Starts at `0` when the segment is empty and increments by `1` on every
+    /// successful write. Failed writes do not increment the counter.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.region.generation()
+    }
+
+    /// Reads raw bytes into a `Vec<u8>` under a shared read lock only if the
+    /// segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first: if no new write has occurred since
+    /// `*last_gen`, returns `Ok(None)` without acquiring any lock. On a
+    /// successful read, updates `*last_gen` to the generation of the read
+    /// payload.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    pub fn read_bytes_if_changed(&self, last_gen: &mut u64) -> Result<Option<Vec<u8>>, ShmError> {
+        self.with_bytes_if_changed(last_gen, |bytes| bytes.to_vec())
+    }
+
+    /// Provides zero-copy read access to the raw active payload slice under a
+    /// shared read lock only if the segment's generation differs from
+    /// `*last_gen`.
+    ///
+    /// Performs a lock-free check first and skips locking when unchanged.
+    /// Updates `*last_gen` only after `f` returns.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    pub fn with_bytes_if_changed<R>(
+        &self,
+        last_gen: &mut u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, ShmError> {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.lock_read()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(None)? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let out = f(slice);
+        *last_gen = current_gen;
+        Ok(Some(out))
+    }
+
+    /// Reads and deserializes the active `postcard` payload under a shared read
+    /// lock only if the segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only if
+    /// deserialization succeeds.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `postcard`.
+    /// * [`ShmError::Postcard`] if deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "postcard")]
+    pub fn read_if_changed<T>(&self, last_gen: &mut u64) -> Result<Option<T>, ShmError>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.lock_read()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_POSTCARD))? })
+        else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let value = postcard::from_bytes(slice)?;
+        *last_gen = current_gen;
+        Ok(Some(value))
+    }
+
+    /// Provides validated zero-copy access to the archived `rkyv` payload under
+    /// a shared read lock only if the segment's generation differs from
+    /// `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only after
+    /// validation and `f` succeed.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if `bytecheck` validation fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "rkyv")]
+    pub fn with_rkyv_if_changed<T, R>(
+        &self,
+        last_gen: &mut u64,
+        f: impl FnOnce(&T::Archived) -> R,
+    ) -> Result<Option<R>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.lock_read()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        let out = f(archived);
+        *last_gen = current_gen;
+        Ok(Some(out))
+    }
+
+    /// Validates and deserializes an owned `T` via `rkyv` under a shared read
+    /// lock only if the segment's generation differs from `*last_gen`.
+    ///
+    /// Performs a lock-free check first and updates `*last_gen` only if
+    /// deserialization succeeds.
+    ///
+    /// # Errors
+    /// * [`ShmError::Closed`] if the creator has dropped the segment.
+    /// * [`ShmError::FormatMismatch`] if the latest message was not written
+    ///   with `rkyv`.
+    /// * [`ShmError::Rkyv`] if validation or deserialization fails.
+    /// * [`ShmError::Io`] if acquiring the read lock fails.
+    #[cfg(feature = "rkyv")]
+    pub fn read_rkyv_if_changed<T>(&self, last_gen: &mut u64) -> Result<Option<T>, ShmError>
+    where
+        T: rkyv::Archive,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    {
+        if !self.region.has_change(*last_gen)? {
+            return Ok(None);
+        }
+        let _guard = self.lock_read()?;
+        let Some(slice) = (unsafe { self.region.read_payload_slice(Some(FORMAT_RKYV))? }) else {
+            return Ok(None);
+        };
+        let current_gen = self.region.generation();
+        if current_gen == *last_gen {
+            return Ok(None);
+        }
+        let value = rkyv::from_bytes::<T, rkyv::rancor::Error>(slice)?;
+        *last_gen = current_gen;
         Ok(Some(value))
     }
 }
@@ -2690,5 +3465,336 @@ mod tests {
                 Some(&b"after-panic"[..])
             );
         }
+    }
+
+    #[test]
+    fn locked_timeout_returns_timeout_while_held_and_succeeds_after_release() {
+        let path = unique_path("locked_timeout");
+        let shm = LockedSharedMemory::create(&path, 64).unwrap();
+        shm.write_bytes_timeout(b"initial", Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(
+            shm.read_bytes_timeout(Duration::from_millis(50))
+                .unwrap()
+                .as_deref(),
+            Some(&b"initial"[..])
+        );
+
+        // Hold the exclusive semaphore directly to simulate a stalled peer.
+        let held = shm.semaphore.lock().unwrap();
+        let short = Duration::from_millis(15);
+
+        assert!(matches!(
+            shm.write_bytes_timeout(b"blocked", short),
+            Err(ShmError::Timeout { timeout }) if timeout == short
+        ));
+        assert!(matches!(
+            shm.read_bytes_timeout(short),
+            Err(ShmError::Timeout { timeout }) if timeout == short
+        ));
+        assert!(matches!(
+            shm.with_bytes_timeout(short, |b| b.len()),
+            Err(ShmError::Timeout { timeout }) if timeout == short
+        ));
+
+        drop(held);
+
+        // After release, both bounded and Duration::MAX calls succeed.
+        shm.write_bytes_timeout(b"updated", Duration::MAX).unwrap();
+        assert_eq!(
+            shm.read_bytes_timeout(Duration::MAX).unwrap().as_deref(),
+            Some(&b"updated"[..])
+        );
+    }
+
+    #[test]
+    fn rw_timeout_respects_concurrent_readers_and_rolls_back_reader_count() {
+        let path = unique_path("rw_timeout");
+        let shm = RWLockedSharedMemory::create(&path, 64).unwrap();
+        shm.write_bytes_timeout(b"v1", Duration::from_millis(50))
+            .unwrap();
+
+        let short = Duration::from_millis(15);
+
+        // 1. While a read lock is held: concurrent readers succeed, writers time out.
+        {
+            let _read_guard = shm.lock_read().unwrap();
+            assert_eq!(
+                shm.read_bytes_timeout(short).unwrap().as_deref(),
+                Some(&b"v1"[..])
+            );
+            assert!(matches!(
+                shm.write_bytes_timeout(b"blocked-writer", short),
+                Err(ShmError::Timeout { timeout }) if timeout == short
+            ));
+        }
+        assert_eq!(shm.region.header().reader_count.load(Ordering::Acquire), 0);
+
+        // 2. While a write lock is held: both readers and writers time out cleanly.
+        {
+            let _write_guard = shm.lock_write().unwrap();
+            assert!(matches!(
+                shm.read_bytes_timeout(short),
+                Err(ShmError::Timeout { timeout }) if timeout == short
+            ));
+            assert!(matches!(
+                shm.write_bytes_timeout(b"blocked-writer-2", short),
+                Err(ShmError::Timeout { timeout }) if timeout == short
+            ));
+            assert_eq!(shm.region.header().reader_count.load(Ordering::Acquire), 0);
+        }
+
+        // 3. While only `resource` is held (turnstile free): first reader times out
+        //    on `resource` and MUST roll back `reader_count` to 0.
+        {
+            let _resource_guard = shm.resource.lock().unwrap();
+            assert!(matches!(
+                shm.read_bytes_timeout(short),
+                Err(ShmError::Timeout { timeout }) if timeout == short
+            ));
+            assert_eq!(shm.region.header().reader_count.load(Ordering::Acquire), 0);
+        }
+
+        // 4. After release, normal & Duration::MAX timeout operations succeed.
+        shm.write_bytes_timeout(b"v2", Duration::MAX).unwrap();
+        assert_eq!(
+            shm.read_bytes_timeout(Duration::MAX).unwrap().as_deref(),
+            Some(&b"v2"[..])
+        );
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn postcard_timeout_roundtrip_and_contention() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Item {
+            id: u32,
+        }
+
+        let path = unique_path("postcard_timeout");
+        let shm = RWLockedSharedMemory::create(&path, 64).unwrap();
+        let short = Duration::from_millis(15);
+
+        shm.write_timeout(&Item { id: 42 }, short).unwrap();
+        assert_eq!(
+            shm.read_timeout::<Item>(short).unwrap(),
+            Some(Item { id: 42 })
+        );
+
+        let _write_guard = shm.lock_write().unwrap();
+        assert!(matches!(
+            shm.write_timeout(&Item { id: 43 }, short),
+            Err(ShmError::Timeout { .. })
+        ));
+        assert!(matches!(
+            shm.read_timeout::<Item>(short),
+            Err(ShmError::Timeout { .. })
+        ));
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn rkyv_timeout_roundtrip_and_contention() {
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
+        struct Item {
+            id: u64,
+        }
+
+        let path = unique_path("rkyv_timeout");
+        let shm = RWLockedSharedMemory::create(&path, 64).unwrap();
+        let short = Duration::from_millis(15);
+
+        shm.write_rkyv_timeout(&Item { id: 99 }, short).unwrap();
+        assert_eq!(
+            shm.with_rkyv_timeout::<Item, _>(short, |a| a.id.to_native())
+                .unwrap(),
+            Some(99)
+        );
+        assert_eq!(
+            shm.read_rkyv_timeout::<Item>(short).unwrap(),
+            Some(Item { id: 99 })
+        );
+
+        let _write_guard = shm.lock_write().unwrap();
+        assert!(matches!(
+            shm.write_rkyv_timeout(&Item { id: 100 }, short),
+            Err(ShmError::Timeout { .. })
+        ));
+        assert!(matches!(
+            shm.with_rkyv_timeout::<Item, _>(short, |a| a.id.to_native()),
+            Err(ShmError::Timeout { .. })
+        ));
+        assert!(matches!(
+            shm.read_rkyv_timeout::<Item>(short),
+            Err(ShmError::Timeout { .. })
+        ));
+    }
+
+    #[test]
+    fn generation_counter_and_if_changed_lock_free_fast_path() {
+        // LockedSharedMemory
+        {
+            let path = unique_path("gen_locked");
+            let creator = LockedSharedMemory::create(&path, 32).unwrap();
+            let reader = LockedSharedMemory::open(&path).unwrap();
+
+            assert_eq!(creator.generation(), 0);
+            assert_eq!(reader.generation(), 0);
+
+            let mut last_gen = 0u64;
+            // Even while the semaphore is held, unchanged check returns Ok(None) lock-free!
+            {
+                let _held = creator.semaphore.lock().unwrap();
+                assert_eq!(reader.read_bytes_if_changed(&mut last_gen).unwrap(), None);
+                assert_eq!(last_gen, 0);
+            }
+
+            creator.write_bytes(b"first").unwrap();
+            assert_eq!(reader.generation(), 1);
+            assert_eq!(
+                reader
+                    .read_bytes_if_changed(&mut last_gen)
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"first"[..])
+            );
+            assert_eq!(last_gen, 1);
+
+            // Second call with unchanged generation skips locking completely.
+            {
+                let _held = creator.semaphore.lock().unwrap();
+                assert_eq!(reader.read_bytes_if_changed(&mut last_gen).unwrap(), None);
+            }
+
+            // Failed oversized write does NOT increment generation.
+            assert!(matches!(
+                creator.write_bytes(&[0u8; 64]),
+                Err(ShmError::BufferTooSmall { .. })
+            ));
+            assert_eq!(reader.generation(), 1);
+
+            creator.write_bytes(b"second").unwrap();
+            assert_eq!(reader.generation(), 2);
+            assert_eq!(
+                reader
+                    .with_bytes_if_changed(&mut last_gen, |b| b.len())
+                    .unwrap(),
+                Some(6)
+            );
+            assert_eq!(last_gen, 2);
+
+            // Dropping creator immediately yields Closed even when generation is unchanged.
+            drop(creator);
+            assert!(matches!(
+                reader.read_bytes_if_changed(&mut last_gen),
+                Err(ShmError::Closed)
+            ));
+        }
+
+        // RWLockedSharedMemory
+        {
+            let path = unique_path("gen_rw");
+            let creator = RWLockedSharedMemory::create(&path, 32).unwrap();
+            let reader = RWLockedSharedMemory::open(&path).unwrap();
+
+            let mut last_gen = 0u64;
+            creator.write_bytes(b"alpha").unwrap();
+            assert_eq!(reader.generation(), 1);
+            assert_eq!(
+                reader
+                    .read_bytes_if_changed(&mut last_gen)
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"alpha"[..])
+            );
+            assert_eq!(last_gen, 1);
+
+            // Even while a writer holds the exclusive lock, unchanged check skips locking.
+            {
+                let _write_guard = creator.lock_write().unwrap();
+                assert_eq!(reader.read_bytes_if_changed(&mut last_gen).unwrap(), None);
+            }
+
+            creator.write_bytes(b"beta").unwrap();
+            assert_eq!(
+                reader
+                    .read_bytes_if_changed(&mut last_gen)
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"beta"[..])
+            );
+            assert_eq!(last_gen, 2);
+
+            drop(creator);
+            assert!(matches!(
+                reader.read_bytes_if_changed(&mut last_gen),
+                Err(ShmError::Closed)
+            ));
+        }
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn postcard_read_if_changed_tracks_generation_and_preserves_on_error() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Msg {
+            n: u32,
+        }
+
+        let path = unique_path("gen_postcard");
+        let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+        let reader = RWLockedSharedMemory::open(&path).unwrap();
+        let mut last_gen = 0u64;
+
+        // Writing raw bytes increments generation, but `read_if_changed` fails with
+        // FormatMismatch and must NOT advance `last_gen`.
+        creator.write_bytes(b"raw").unwrap();
+        assert!(matches!(
+            reader.read_if_changed::<Msg>(&mut last_gen),
+            Err(ShmError::FormatMismatch { .. })
+        ));
+        assert_eq!(last_gen, 0);
+
+        creator.write(&Msg { n: 10 }).unwrap();
+        assert_eq!(
+            reader.read_if_changed::<Msg>(&mut last_gen).unwrap(),
+            Some(Msg { n: 10 })
+        );
+        assert_eq!(last_gen, 2);
+        assert_eq!(reader.read_if_changed::<Msg>(&mut last_gen).unwrap(), None);
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn rkyv_if_changed_tracks_generation() {
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
+        struct Msg {
+            n: u64,
+        }
+
+        let path = unique_path("gen_rkyv");
+        let creator = RWLockedSharedMemory::create(&path, 64).unwrap();
+        let reader = RWLockedSharedMemory::open(&path).unwrap();
+        let mut last_gen = 0u64;
+
+        creator.write_rkyv(&Msg { n: 7 }).unwrap();
+        assert_eq!(
+            reader
+                .with_rkyv_if_changed::<Msg, _>(&mut last_gen, |a| a.n.to_native())
+                .unwrap(),
+            Some(7)
+        );
+        assert_eq!(last_gen, 1);
+        assert_eq!(
+            reader.read_rkyv_if_changed::<Msg>(&mut last_gen).unwrap(),
+            None
+        );
+
+        creator.write_rkyv(&Msg { n: 8 }).unwrap();
+        assert_eq!(
+            reader.read_rkyv_if_changed::<Msg>(&mut last_gen).unwrap(),
+            Some(Msg { n: 8 })
+        );
+        assert_eq!(last_gen, 2);
     }
 }

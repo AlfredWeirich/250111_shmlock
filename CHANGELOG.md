@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-21
+
+### Added
+- Lock-free 64-bit `generation: AtomicU64` publication counter in `ShmHeader` (occupying the existing 8-byte tail padding, keeping `HEADER_SIZE == 48`) with `generation()`, `read_bytes_if_changed`, `with_bytes_if_changed`, `read_if_changed` (`postcard`), and `with_rkyv_if_changed` / `read_rkyv_if_changed` (`rkyv`) on both `LockedSharedMemory` and `RWLockedSharedMemory`.
+- `ShmError::Timeout { timeout: Duration }` variant for bounded lock acquisition failures.
+- Timeout-bounded read and write methods on both `LockedSharedMemory` and `RWLockedSharedMemory`: `write_bytes_timeout`, `read_bytes_timeout`, `with_bytes_timeout`, `write_timeout`, `read_timeout` (`postcard`), and `write_rkyv_timeout`, `with_rkyv_timeout`, `read_rkyv_timeout` (`rkyv`).
+- Feature-free `examples/raw_bytes.rs` example demonstrating `write_bytes`, zero-copy `with_bytes`, `read_bytes`, `BufferTooSmall`, and `Closed` with `default = []`.
+- Unit tests covering exclusive and reader-writer timeouts, concurrent readers under timeout, `reader_count` rollback on `resource` timeout, `Duration::MAX`, and lock-free `generation` / `*_if_changed` fast paths.
+
+### Changed
+- Updated all examples, doc-examples, README Quick Start snippets, and multi-process integration tests to use `std::env::temp_dir()` instead of hardcoded `/tmp` paths.
+
 ## [0.3.1] - 2026-12-21
 
 ### Changed
@@ -61,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Common `ShmError` error enum and `PayloadFormat` format tracking with mode and format mismatch validation.
 - Runnable examples (`shm_writer`, `shm_reader`, `rwshm_writer`, `rwshm_reader`, `rkyv_zero_copy`, `tst_sem`) and multi-process IPC integration tests (`tests/multiprocess_ipc.rs`).
 
-[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/AlfredWeirich/shmlock/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.1

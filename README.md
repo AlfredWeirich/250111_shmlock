@@ -204,7 +204,7 @@ Offset 0                       Offset 48                    Offset 48 + slot_str
 |  - active_slot, format       |                            |                            |
 |  - reader_count              |                            |                            |
 |  - slot_capacity, data_len   |                            |                            |
-|  - sem_id (64-bit instance)  |                            |                            |
+|  - sem_id, generation        |                            |                            |
 +------------------------------+----------------------------+----------------------------+
 ```
 
@@ -306,6 +306,7 @@ All fallible operations return `Result<T, ShmError>`. Common variants include:
 | Variant | Meaning |
 | --- | --- |
 | `ShmError::Closed` | The creator dropped the shared memory segment. |
+| `ShmError::Timeout` | Lock could not be acquired within the requested timeout (`*_timeout` methods). |
 | `ShmError::BufferTooSmall` | Payload exceeds the segment's per-slot capacity (previous payload stays intact). |
 | `ShmError::FormatMismatch` | Read method format does not match the last write format (`Raw`, `Postcard`, `Rkyv`). |
 | `ShmError::LockModeMismatch` | Segment was opened with the wrong type (`LockedSharedMemory` vs `RWLockedSharedMemory`). |
