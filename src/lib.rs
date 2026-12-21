@@ -55,7 +55,7 @@
 //!   replaced (`rename`) at the target path, preventing startup `ENOENT` races
 //!   for readers polling `open()`.
 //! - **macOS & Container Compatibility**: Each segment stores a unique 64-bit
-//!   `sem_id` directly in [`ShmHeader`], deriving short POSIX semaphore names
+//!   `sem_id` directly in the internal `ShmHeader`, deriving short POSIX semaphore names
 //!   (`/shm_<16-hex>_<suffix>`, 23 bytes) that stay safely under macOS's
 //!   31-byte `PSEMNAMLEN` limit and work seamlessly across symlinks, hard links,
 //!   relative paths, and container bind-mounts.
@@ -118,6 +118,9 @@
 //! # #[cfg(not(feature = "postcard"))]
 //! # fn main() {}
 //! ```
+
+#[cfg(not(unix))]
+compile_error!("shmlock only supports Unix/POSIX targets (e.g., Linux, macOS, BSD).");
 
 use libc::{
     MAP_FAILED, MAP_SHARED, O_CREAT, O_EXCL, PROT_READ, PROT_WRITE, S_IRUSR, S_IWUSR, SEM_FAILED,
@@ -277,9 +280,11 @@ pub enum ShmError {
     /// Segment was created with a different synchronization primitive.
     #[error("lock mode mismatch: segment uses mode {actual}, attempted to open as mode {expected}")]
     LockModeMismatch {
-        /// Lock mode requested by the caller.
+        /// Lock mode requested by the caller (`1` = [`LockedSharedMemory`],
+        /// `2` = [`RWLockedSharedMemory`]).
         expected: u8,
-        /// Lock mode stored in the segment header.
+        /// Lock mode stored in the segment header (`1` = [`LockedSharedMemory`],
+        /// `2` = [`RWLockedSharedMemory`]).
         actual: u8,
     },
 
@@ -355,20 +360,22 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Storing the canonical path on the creator ensures `Drop` always removes the
 /// exact backing file it created even if the process later changes its working
 /// directory.
-fn canonical_create_path(mmap_path: &str) -> Result<PathBuf, ShmError> {
-    let path = Path::new(mmap_path);
-    let Some(file_name) = path.file_name() else {
+fn canonical_create_path(mmap_path: &Path) -> Result<PathBuf, ShmError> {
+    let Some(file_name) = mmap_path.file_name() else {
         return Err(ShmError::Io {
-            context: format!("invalid shared memory file path {mmap_path}"),
+            context: format!("invalid shared memory file path {}", mmap_path.display()),
             source: io::Error::from(io::ErrorKind::InvalidInput),
         });
     };
-    let parent = match path.parent() {
+    let parent = match mmap_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     let canonical_parent = std::fs::canonicalize(parent).map_err(|source| ShmError::Io {
-        context: format!("unable to canonicalize parent directory for {mmap_path}"),
+        context: format!(
+            "unable to canonicalize parent directory for {}",
+            mmap_path.display()
+        ),
         source,
     })?;
     Ok(canonical_parent.join(file_name))
@@ -457,11 +464,18 @@ fn validate_sem_name(name: &str) -> Result<CString, ShmError> {
             reason: "must not contain additional '/' characters",
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if name.len() > 31 {
         return Err(ShmError::InvalidSemaphoreName {
             name: name.to_string(),
-            reason: "exceeds macOS 31-byte PSEMNAMLEN limit",
+            reason: "exceeds Apple 31-byte PSEMNAMLEN limit",
+        });
+    }
+    #[cfg(target_os = "linux")]
+    if name.len() > 251 {
+        return Err(ShmError::InvalidSemaphoreName {
+            name: name.to_string(),
+            reason: "exceeds Linux 251-byte named semaphore limit",
         });
     }
 
@@ -727,11 +741,11 @@ impl Semaphore {
         Ok(())
     }
 
-    /// Retrieves the current value of the semaphore (Linux only).
+    /// Retrieves the current value of the semaphore (non-Apple Unix platforms).
     ///
-    /// Returns [`ShmError::UnsupportedPlatform`] on macOS, where POSIX
-    /// `sem_getvalue` is not implemented.
-    #[cfg(target_os = "linux")]
+    /// Returns [`ShmError::UnsupportedPlatform`] on Apple platforms (macOS,
+    /// iOS), where POSIX `sem_getvalue` is not implemented.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     pub fn get_value(&self) -> Result<u32, ShmError> {
         let mut value: c_int = 0;
         if unsafe { libc::sem_getvalue(self.id, &mut value) } == -1 {
@@ -743,11 +757,11 @@ impl Semaphore {
         Ok(value.max(0) as u32)
     }
 
-    /// Retrieves the current value of the semaphore (unsupported on macOS).
-    #[cfg(target_os = "macos")]
+    /// Retrieves the current value of the semaphore (unsupported on Apple platforms).
+    #[cfg(target_vendor = "apple")]
     pub fn get_value(&self) -> Result<u32, ShmError> {
         Err(ShmError::UnsupportedPlatform(
-            "sem_getvalue is not supported on macOS",
+            "sem_getvalue is not supported on Apple platforms",
         ))
     }
 }
@@ -965,20 +979,20 @@ impl MmapRegion {
         })
     }
 
-    fn open(mmap_path: &str, expected_mode: u8) -> Result<Self, ShmError> {
+    fn open(mmap_path: &Path, expected_mode: u8) -> Result<Self, ShmError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(mmap_path)
             .map_err(|source| ShmError::Io {
-                context: format!("unable to open shared memory file {mmap_path}"),
+                context: format!("unable to open shared memory file {}", mmap_path.display()),
                 source,
             })?;
 
         let actual_len = file
             .metadata()
             .map_err(|source| ShmError::Io {
-                context: format!("unable to stat shared memory file {mmap_path}"),
+                context: format!("unable to stat shared memory file {}", mmap_path.display()),
                 source,
             })?
             .len();
@@ -1006,7 +1020,10 @@ impl MmapRegion {
         };
 
         if addr == MAP_FAILED {
-            return Err(last_os_err(format!("failed to map memory {mmap_path}")));
+            return Err(last_os_err(format!(
+                "failed to map memory {}",
+                mmap_path.display()
+            )));
         }
 
         // Wrap early with `is_creator: false` so `munmap` runs automatically on
@@ -1017,7 +1034,7 @@ impl MmapRegion {
             slot_capacity: 0,
             slot_stride: 0,
             sem_id: 0,
-            path: PathBuf::from(mmap_path),
+            path: mmap_path.to_path_buf(),
             is_creator: false,
         };
 
@@ -1326,8 +1343,8 @@ impl LockedSharedMemory {
     /// * [`ShmError::Io`] (typically `AlreadyExists`) if `mmap_path` or its
     ///   semaphore already exists. Use [`LockedSharedMemory::create_or_replace`]
     ///   to recover from stale state after a crash.
-    pub fn create(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
-        Self::create_inner(mmap_path, capacity, false)
+    pub fn create(mmap_path: impl AsRef<Path>, capacity: usize) -> Result<Self, ShmError> {
+        Self::create_inner(mmap_path.as_ref(), capacity, false)
     }
 
     /// Creates a new shared memory segment with `capacity` usable payload bytes,
@@ -1339,11 +1356,14 @@ impl LockedSharedMemory {
     /// # Errors
     /// * [`ShmError::InvalidCapacity`] if `capacity == 0` or overflows layout math.
     /// * [`ShmError::Io`] if file creation, `mmap`, or semaphore creation fails.
-    pub fn create_or_replace(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
-        Self::create_inner(mmap_path, capacity, true)
+    pub fn create_or_replace(
+        mmap_path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> Result<Self, ShmError> {
+        Self::create_inner(mmap_path.as_ref(), capacity, true)
     }
 
-    fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
+    fn create_inner(mmap_path: &Path, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         // Validate capacity before touching OS resources.
         let _ = compute_layout(capacity)?;
         let canonical_path = canonical_create_path(mmap_path)?;
@@ -1393,8 +1413,8 @@ impl LockedSharedMemory {
     /// * [`ShmError::LockModeMismatch`] if the file was created as
     ///   [`RWLockedSharedMemory`].
     /// * [`ShmError::Closed`] if the creator has already closed the segment.
-    pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
-        let region = MmapRegion::open(mmap_path, MODE_LOCKED)?;
+    pub fn open(mmap_path: impl AsRef<Path>) -> Result<Self, ShmError> {
+        let region = MmapRegion::open(mmap_path.as_ref(), MODE_LOCKED)?;
         let sem_name = format_sem_name(region.sem_id(), 'l');
         let semaphore = Semaphore::open(&sem_name)?;
 
@@ -1657,8 +1677,8 @@ impl RWLockedSharedMemory {
     /// * [`ShmError::Io`] (typically `AlreadyExists`) if `mmap_path` or any of
     ///   its semaphores already exists. Use
     ///   [`RWLockedSharedMemory::create_or_replace`] for crash recovery.
-    pub fn create(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
-        Self::create_inner(mmap_path, capacity, false)
+    pub fn create(mmap_path: impl AsRef<Path>, capacity: usize) -> Result<Self, ShmError> {
+        Self::create_inner(mmap_path.as_ref(), capacity, false)
     }
 
     /// Creates a new reader-writer synchronized shared memory segment with
@@ -1668,11 +1688,14 @@ impl RWLockedSharedMemory {
     /// # Errors
     /// * [`ShmError::InvalidCapacity`] if `capacity == 0` or overflows layout math.
     /// * [`ShmError::Io`] if file creation, `mmap`, or semaphore creation fails.
-    pub fn create_or_replace(mmap_path: &str, capacity: usize) -> Result<Self, ShmError> {
-        Self::create_inner(mmap_path, capacity, true)
+    pub fn create_or_replace(
+        mmap_path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> Result<Self, ShmError> {
+        Self::create_inner(mmap_path.as_ref(), capacity, true)
     }
 
-    fn create_inner(mmap_path: &str, capacity: usize, replace: bool) -> Result<Self, ShmError> {
+    fn create_inner(mmap_path: &Path, capacity: usize, replace: bool) -> Result<Self, ShmError> {
         let _ = compute_layout(capacity)?;
         let canonical_path = canonical_create_path(mmap_path)?;
 
@@ -1730,8 +1753,8 @@ impl RWLockedSharedMemory {
     /// * [`ShmError::LockModeMismatch`] if the file was created as
     ///   [`LockedSharedMemory`].
     /// * [`ShmError::Closed`] if the creator has already closed the segment.
-    pub fn open(mmap_path: &str) -> Result<Self, ShmError> {
-        let region = MmapRegion::open(mmap_path, MODE_RW_LOCKED)?;
+    pub fn open(mmap_path: impl AsRef<Path>) -> Result<Self, ShmError> {
+        let region = MmapRegion::open(mmap_path.as_ref(), MODE_RW_LOCKED)?;
         let sem_id = region.sem_id();
         let turnstile = Semaphore::open(&format_sem_name(sem_id, 't'))?;
         let resource = Semaphore::open(&format_sem_name(sem_id, 'r'))?;
@@ -2601,5 +2624,70 @@ mod tests {
             new_reader.read_bytes().unwrap().as_deref(),
             Some(&b"new-instance"[..])
         );
+    }
+
+    #[test]
+    fn as_ref_path_accepts_pathbuf_and_path() {
+        let path_buf = PathBuf::from(unique_path("as_ref_path_locked"));
+        let creator = LockedSharedMemory::create(&path_buf, 64).unwrap();
+        let reader = LockedSharedMemory::open(path_buf.as_path()).unwrap();
+        creator.write_bytes(b"pathbuf-ok").unwrap();
+        assert_eq!(
+            reader.read_bytes().unwrap().as_deref(),
+            Some(&b"pathbuf-ok"[..])
+        );
+
+        let rw_path_buf = PathBuf::from(unique_path("as_ref_path_rw"));
+        let rw_creator = RWLockedSharedMemory::create_or_replace(&rw_path_buf, 64).unwrap();
+        let rw_reader = RWLockedSharedMemory::open(rw_path_buf.as_path()).unwrap();
+        rw_creator.write_bytes(b"rw-pathbuf-ok").unwrap();
+        assert_eq!(
+            rw_reader.read_bytes().unwrap().as_deref(),
+            Some(&b"rw-pathbuf-ok"[..])
+        );
+    }
+
+    #[test]
+    fn closure_panic_releases_locks_cleanly() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // LockedSharedMemory: panic inside `with_bytes` must release the semaphore.
+        {
+            let path = unique_path("panic_unwind_locked");
+            let shm = LockedSharedMemory::create(&path, 64).unwrap();
+            shm.write_bytes(b"before-panic").unwrap();
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = shm.with_bytes(|_| panic!("boom in locked reader"));
+            }));
+            assert!(res.is_err());
+
+            // Subsequent write and read must not deadlock.
+            shm.write_bytes(b"after-panic").unwrap();
+            assert_eq!(
+                shm.read_bytes().unwrap().as_deref(),
+                Some(&b"after-panic"[..])
+            );
+        }
+
+        // RWLockedSharedMemory: panic inside `with_bytes` must decrement `reader_count`
+        // and release `resource` so writers are not blocked.
+        {
+            let path = unique_path("panic_unwind_rw");
+            let shm = RWLockedSharedMemory::create(&path, 64).unwrap();
+            shm.write_bytes(b"before-panic").unwrap();
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = shm.with_bytes(|_| panic!("boom in rw reader"));
+            }));
+            assert!(res.is_err());
+
+            assert_eq!(shm.region.header().reader_count.load(Ordering::Acquire), 0);
+            shm.write_bytes(b"after-panic").unwrap();
+            assert_eq!(
+                shm.read_bytes().unwrap().as_deref(),
+                Some(&b"after-panic"[..])
+            );
+        }
     }
 }

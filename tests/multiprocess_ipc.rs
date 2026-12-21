@@ -1,4 +1,4 @@
-use shmlock::{RWLockedSharedMemory, ShmError};
+use shmlock::{LockedSharedMemory, RWLockedSharedMemory, ShmError};
 use std::{
     env, io,
     process::Command,
@@ -31,6 +31,26 @@ fn open_when_published(path: &str, timeout: Duration) -> Result<RWLockedSharedMe
             Err(other) => {
                 return Err(format!(
                     "unexpected open error (publication race?): {other}"
+                ));
+            }
+        }
+    }
+}
+
+fn open_locked_when_published(path: &str, timeout: Duration) -> Result<LockedSharedMemory, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match LockedSharedMemory::open(path) {
+            Ok(shm) => return Ok(shm),
+            Err(ShmError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for {path}"));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(other) => {
+                return Err(format!(
+                    "unexpected locked open error (publication race?): {other}"
                 ));
             }
         }
@@ -160,6 +180,45 @@ fn child_worker_entrypoint() {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        "locked_reader" => {
+            let shm = open_locked_when_published(&path, Duration::from_secs(5))
+                .expect("child locked_reader failed to open");
+            let mut seen = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match shm.with_bytes(|bytes| {
+                    assert_eq!(bytes.len(), 8);
+                    let a = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let b = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    assert_eq!(b, a.wrapping_mul(0x9E37_79B9));
+                }) {
+                    Ok(Some(())) => {
+                        seen += 1;
+                    }
+                    Ok(None) => {}
+                    Err(ShmError::Closed) => break,
+                    Err(e) => panic!("unexpected locked read error in child: {e}"),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child locked_reader timed out waiting for Closed"
+                );
+                thread::sleep(Duration::from_micros(300));
+            }
+            assert!(seen > 0, "child locked_reader observed zero messages");
+        }
+        "locked_writer" => {
+            let shm = open_locked_when_published(&path, Duration::from_secs(5))
+                .expect("child locked_writer failed to open");
+            for seq in 1..=60u32 {
+                let mut frame = [0u8; 8];
+                frame[0..4].copy_from_slice(&seq.to_le_bytes());
+                frame[4..8].copy_from_slice(&seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+                shm.write_bytes(&frame)
+                    .expect("child locked write_bytes failed");
+                thread::sleep(Duration::from_micros(250));
+            }
+        }
         other => panic!("unknown SHM_MP_ROLE: {other}"),
     }
 }
@@ -238,6 +297,39 @@ fn multiprocess_writer_and_reader_stop_on_creator_close() {
     drop(creator);
 
     assert!(writer_child.wait().unwrap().success());
+    assert!(reader_child.wait().unwrap().success());
+}
+
+#[test]
+fn multiprocess_locked_ipc_roundtrip_and_close() {
+    let path = unique_ipc_path("locked_ipc");
+
+    // Spawn reader before `create()` to verify startup publication safety for LockedSharedMemory.
+    let mut reader_child = spawn_worker("locked_reader", &path);
+    thread::sleep(Duration::from_millis(10));
+
+    let creator = LockedSharedMemory::create(&path, 128).expect("parent locked create failed");
+
+    let init_seq = 500u32;
+    let mut frame = [0u8; 8];
+    frame[0..4].copy_from_slice(&init_seq.to_le_bytes());
+    frame[4..8].copy_from_slice(&init_seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+    creator.write_bytes(&frame).unwrap();
+
+    let mut writer_child = spawn_worker("locked_writer", &path);
+
+    for seq in 1000..1030u32 {
+        let mut f = [0u8; 8];
+        f[0..4].copy_from_slice(&seq.to_le_bytes());
+        f[4..8].copy_from_slice(&seq.wrapping_mul(0x9E37_79B9).to_le_bytes());
+        creator.write_bytes(&f).unwrap();
+        thread::sleep(Duration::from_micros(250));
+    }
+
+    assert!(writer_child.wait().unwrap().success());
+    thread::sleep(Duration::from_millis(15));
+    drop(creator);
+
     assert!(reader_child.wait().unwrap().success());
 }
 

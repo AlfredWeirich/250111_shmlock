@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
+- Explicit `#[cfg(not(unix))] compile_error!(...)` guard for clear diagnostics on unsupported non-Unix targets.
+- Broadened `create`, `create_or_replace`, and `open` on `LockedSharedMemory` and `RWLockedSharedMemory` to accept `impl AsRef<Path>` (allowing `Path`, `PathBuf`, `&str`, and `String`).
+- Unit tests `as_ref_path_accepts_pathbuf_and_path` and `closure_panic_releases_locks_cleanly` (verifying unwind safety of `SemaphoreGuard` and `RwReadGuard`).
+- Multi-process integration test `multiprocess_locked_ipc_roundtrip_and_close` for `LockedSharedMemory`.
 - Unit tests verifying `ShmError::Closed` on writes and `open()` after creator drop across raw bytes, `postcard`, and `rkyv` (`write_after_creator_drop_returns_closed_and_preserves_closed_state`, `postcard_write_after_creator_drop_returns_closed`, `rkyv_write_after_creator_drop_returns_closed`, `publish_slot_and_open_reject_closed_segment`).
 - Unit test verifying extreme semaphore timeouts (`Duration::MAX`, `Duration::ZERO`) do not panic (`semaphore_extreme_timeouts_do_not_panic`).
 - Multi-process integration test `multiprocess_writer_and_reader_stop_on_creator_close` ensuring concurrent peer writers and readers terminate cleanly when the creator drops the segment.
@@ -20,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed custom `rustfmt.toml` (`max_width = 70`) and formatted the codebase with standard Edition 2024 `cargo fmt`.
 - Removed all `eprintln!` calls from library `Drop` implementations (`SemaphoreGuard`, `Semaphore`, `MmapRegion`, `RwReadGuard`).
 - Marked `ShmError` as `#[non_exhaustive]` so new error variants can be introduced in future releases without breaking downstream `match` expressions.
-- Updated `# Errors` documentation on `open`, `write_bytes`, `write`, and `write_rkyv` to document `ShmError::Closed`.
+- Generalized `Semaphore::get_value` and the 31-byte `PSEMNAMLEN` check from `macos`/`linux`-only to `target_vendor = "apple"` vs. non-Apple Unix (enabling BSD/Android/iOS support) and added deterministic 251-byte semaphore name validation on Linux.
+- Updated `# Errors` documentation on `open`, `write_bytes`, `write`, and `write_rkyv` to document `ShmError::Closed`, and clarified mode numbers in `ShmError::LockModeMismatch`.
 
 ### Fixed
 - Eliminated path-hashing mismatches between creators and readers by storing `sem_id` in `ShmHeader`, and switched `create()` existence checks to `symlink_metadata`.
@@ -48,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Common `ShmError` error enum and `PayloadFormat` format tracking with mode and format mismatch validation.
 - Runnable examples (`shm_writer`, `shm_reader`, `rwshm_writer`, `rwshm_reader`, `rkyv_zero_copy`, `tst_sem`) and multi-process IPC integration tests (`tests/multiprocess_ipc.rs`).
 
-[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/AlfredWeirich/shmlock/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/AlfredWeirich/shmlock/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.1
 [0.2.0]: https://github.com/AlfredWeirich/shmlock/releases/tag/v0.2.0

@@ -31,7 +31,7 @@ Add `shmlock` to your `Cargo.toml`:
 ```toml
 # Default: includes `postcard` (serde-based serialization)
 [dependencies]
-shmlock = "0.2"
+shmlock = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 ```
 
@@ -46,12 +46,12 @@ serde = { version = "1.0", features = ["derive"] }
 ```toml
 # Zero-copy rkyv support (in addition to default postcard)
 [dependencies]
-shmlock = { version = "0.2", features = ["rkyv"] }
+shmlock = { version = "0.3", features = ["rkyv"] }
 rkyv = "0.8"
 
 # Raw bytes + Semaphore only (no serialization crates)
 [dependencies]
-shmlock = { version = "0.2", default-features = false }
+shmlock = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start
