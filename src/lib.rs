@@ -84,7 +84,7 @@
 //! ```
 //! use shmlock::RWLockedSharedMemory;
 //!
-//! let path = format!("/tmp/rw_shm_doc_raw_{}", std::process::id());
+//! let path = std::env::temp_dir().join(format!("rw_shm_doc_raw_{}", std::process::id()));
 //! let writer = RWLockedSharedMemory::create_or_replace(&path, 128)?;
 //! let reader = RWLockedSharedMemory::open(&path)?;
 //!
@@ -107,7 +107,7 @@
 //!     label: String,
 //! }
 //!
-//! let path = format!("/tmp/rw_shm_doc_pc_{}", std::process::id());
+//! let path = std::env::temp_dir().join(format!("rw_shm_doc_pc_{}", std::process::id()));
 //! let writer = RWLockedSharedMemory::create_or_replace(&path, 256)?;
 //! let reader = RWLockedSharedMemory::open(&path)?;
 //!

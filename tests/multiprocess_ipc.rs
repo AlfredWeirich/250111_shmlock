@@ -12,7 +12,10 @@ static MP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn unique_ipc_path(label: &str) -> String {
     let id = MP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    format!("/tmp/rw_shm_mp_{pid}_{id}_{label}")
+    env::temp_dir()
+        .join(format!("rw_shm_mp_{pid}_{id}_{label}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn open_when_published(path: &str, timeout: Duration) -> Result<RWLockedSharedMemory, String> {

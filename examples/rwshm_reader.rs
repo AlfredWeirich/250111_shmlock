@@ -14,7 +14,8 @@ fn main() {
     let name: String = env::args().nth(1).unwrap_or_else(|| "default".to_string());
     let name = format!("Reader_{}", name);
 
-    let shared_memory_reader = match RWLockedSharedMemory::open("/tmp/shared_memory") {
+    let path = env::temp_dir().join("shmlock_example_rw");
+    let shared_memory_reader = match RWLockedSharedMemory::open(&path) {
         Ok(sm) => sm,
         Err(e) => {
             eprintln!("Failed to open shared memory: {}", e);

@@ -9,10 +9,10 @@ struct Telemetry {
 }
 
 fn main() {
-    let path = "/tmp/shared_memory_rkyv_example";
-    let writer = RWLockedSharedMemory::create_or_replace(path, 1024)
+    let path = std::env::temp_dir().join("shared_memory_rkyv_example");
+    let writer = RWLockedSharedMemory::create_or_replace(&path, 1024)
         .expect("failed to create shared memory");
-    let reader = RWLockedSharedMemory::open(path).expect("failed to open shared memory");
+    let reader = RWLockedSharedMemory::open(&path).expect("failed to open shared memory");
 
     let sample = Telemetry {
         seq: 42,

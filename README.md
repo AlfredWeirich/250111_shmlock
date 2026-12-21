@@ -70,13 +70,13 @@ struct Telemetry {
 }
 
 fn main() -> Result<(), ShmError> {
-    let path = "/tmp/shmlock_quickstart_postcard";
+    let path = std::env::temp_dir().join("shmlock_quickstart_postcard");
 
     // Creator allocates the segment (1024 bytes usable per double-buffer slot).
-    let writer = RWLockedSharedMemory::create_or_replace(path, 1024)?;
+    let writer = RWLockedSharedMemory::create_or_replace(&path, 1024)?;
 
     // Another thread or process opens the existing segment; capacity is read from the header.
-    let reader = RWLockedSharedMemory::open(path)?;
+    let reader = RWLockedSharedMemory::open(&path)?;
 
     let sample = Telemetry {
         seq: 1,
@@ -111,9 +111,9 @@ struct Telemetry {
 }
 
 fn main() -> Result<(), ShmError> {
-    let path = "/tmp/shmlock_quickstart_rkyv";
-    let writer = RWLockedSharedMemory::create_or_replace(path, 1024)?;
-    let reader = RWLockedSharedMemory::open(path)?;
+    let path = std::env::temp_dir().join("shmlock_quickstart_rkyv");
+    let writer = RWLockedSharedMemory::create_or_replace(&path, 1024)?;
+    let reader = RWLockedSharedMemory::open(&path)?;
 
     let sample = Telemetry {
         seq: 42,
@@ -149,9 +149,9 @@ Works with any feature set, including `default-features = false`:
 use shmlock::{LockedSharedMemory, ShmError};
 
 fn main() -> Result<(), ShmError> {
-    let path = "/tmp/shmlock_quickstart_raw";
-    let writer = LockedSharedMemory::create_or_replace(path, 256)?;
-    let reader = LockedSharedMemory::open(path)?;
+    let path = std::env::temp_dir().join("shmlock_quickstart_raw");
+    let writer = LockedSharedMemory::create_or_replace(&path, 256)?;
+    let reader = LockedSharedMemory::open(&path)?;
 
     writer.write_bytes(b"hello ipc")?;
 
@@ -271,10 +271,25 @@ Run with the `rkyv` feature enabled:
 cargo run --example rkyv_zero_copy --features rkyv
 ```
 
-### 4. Standalone POSIX Named Semaphore: `tst_sem`
+### 4. Raw Bytes Without Serialization Features: `raw_bytes`
+
+- **File:** [`examples/raw_bytes.rs`](examples/raw_bytes.rs)
+- **Required feature:** None (works with `default = []`)
+- **What it demonstrates:** Self-contained example using `RWLockedSharedMemory` without `postcard` or `rkyv`:
+  1. Writes raw bytes via `write_bytes` and inspects them in place with zero-copy `with_bytes`.
+  2. Publishes and parses a custom 12-byte binary frame via `read_bytes`.
+  3. Verifies that an oversized write fails with `ShmError::BufferTooSmall` while preserving the previous payload, and that dropping the creator yields `ShmError::Closed`.
+
+Run with:
+
+```bash
+cargo run --example raw_bytes
+```
+
+### 5. Standalone POSIX Named Semaphore: `tst_sem`
 
 - **File:** [`examples/tst_sem.rs`](examples/tst_sem.rs)
-- **Required feature:** None (works with `--no-default-features`)
+- **Required feature:** None (works with `default = []`)
 - **What it demonstrates:** Direct usage of `shmlock::Semaphore` outside of shared memory. It creates (or replaces) a counting semaphore `/xxxxx` with an initial value of `3` and calls `try_wait()` four times: the first three calls return `Ok(true)` as the count decrements from `3` to `0`, and the fourth returns `Ok(false)` without blocking.
   - *Platform note:* After each step, the example prints `sem.get_value()`. On **Linux**, this prints `Ok(3)`, `Ok(2)`, `Ok(1)`, `Ok(0)`. On **macOS**, `sem_getvalue` is not implemented by the OS, so `get_value()` returns `Err(ShmError::UnsupportedPlatform(...))`.
 

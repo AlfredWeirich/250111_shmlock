@@ -10,7 +10,8 @@ struct MyStruct {
 }
 
 fn main() {
-    let shared_memory_reader = match LockedSharedMemory::open("/tmp/shared_memory") {
+    let path = std::env::temp_dir().join("shmlock_example_locked");
+    let shared_memory_reader = match LockedSharedMemory::open(&path) {
         Ok(sm) => sm,
         Err(e) => {
             eprintln!("Failed to open shared memory: {}", e);

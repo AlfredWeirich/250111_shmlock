@@ -9,7 +9,8 @@ struct MyStruct {
 }
 
 fn main() {
-    let shared_memory = match LockedSharedMemory::create_or_replace("/tmp/shared_memory", 1024) {
+    let path = std::env::temp_dir().join("shmlock_example_locked");
+    let shared_memory = match LockedSharedMemory::create_or_replace(&path, 1024) {
         Ok(sm) => sm,
         Err(e) => {
             eprintln!("Failed to create shared memory: {}", e);
